@@ -3,8 +3,11 @@
 #include "arch/arch.h"
 #include "console/console.h"
 #include "console/serial.h"
+#include "core/format.h"
 #include "core/string.h"
 #include "fs/vfs.h"
+#include "task/task.h"
+#include "user/syscall.h"
 
 namespace log {
 
@@ -26,6 +29,21 @@ void capture_append(const char* data, usize len) {
 }
 
 void capture_char(char c) { capture_append(&c, 1); }
+
+bool shell_fd(int& fd) {
+    if (!syscall::g_shell_bridge_active) return false;
+    task::Task* self = task::current();
+    if (self == nullptr || !self->shell_attached || self->shell_out_fd < 0) {
+        return false;
+    }
+    fd = self->shell_out_fd;
+    return true;
+}
+
+void shell_out_char(void* ctx, char c) {
+    const int fd = static_cast<int>(reinterpret_cast<u64>(ctx));
+    (void)syscall::kernel_fd_write(fd, &c, 1);
+}
 
 void capture_cstr(const char* s) {
     if (s == nullptr) s = "(null)";
@@ -153,6 +171,12 @@ bool flush_capture(const char* path) {
 }
 
 void vprintf(const char* fmt, va_list ap) {
+    int fd = -1;
+    if (shell_fd(fd)) {
+        format_v(shell_out_char, reinterpret_cast<void*>(static_cast<u64>(fd)),
+                 fmt, ap);
+        return;
+    }
     if (g_timestamp) {
         const u64 ticks = timer::ticks();
         const u64 secs = ticks / 100;
@@ -186,6 +210,11 @@ void printf(const char* fmt, ...) {
 }
 
 void write(const char* data, usize len) {
+    int fd = -1;
+    if (shell_fd(fd)) {
+        (void)syscall::kernel_fd_write(fd, data, len);
+        return;
+    }
     serial::write(data, len);
     if (g_console_enabled) console::write(data, len);
     capture_append(data, len);

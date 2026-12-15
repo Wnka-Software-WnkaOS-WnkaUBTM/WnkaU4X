@@ -38,6 +38,7 @@ static pid_t spawn_terminal(void) {
         setenv("WNKA_TERM_X", xbuf, 1);
         setenv("WNKA_TERM_Y", ybuf, 1);
         setenv("WNKA_TERM_TITLE", title, 1);
+        execl("/bin/wnka-term", "wnka-term", (char *)NULL);
         execl("/wnka-term", "wnka-term", (char *)NULL);
         printf("TINYWM-TERM-FAIL\n");
         fflush(stdout);
@@ -93,7 +94,12 @@ int main(void) {
     for (;;) {
         /* Terminals are forked children of the WM.  Reap finished ones so a
          * closed window does not leave a zombie and its address space behind. */
-        while (waitpid(-1, NULL, WNOHANG) > 0) {
+        int child_status = 0;
+        pid_t reaped;
+        while ((reaped = waitpid(-1, &child_status, WNOHANG)) > 0) {
+            printf("TINYWM-CHILD-EXIT pid=%d status=%d\n", (int)reaped,
+                   child_status);
+            fflush(stdout);
         }
         XNextEvent(dpy, &ev);
         if (ev.type == KeyPress) {

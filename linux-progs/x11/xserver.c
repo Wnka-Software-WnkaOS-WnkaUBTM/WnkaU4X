@@ -19,6 +19,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/ioctl.h>
 #include <sys/syscall.h>
 #include <termios.h>
@@ -129,6 +130,7 @@ static int g_fb_height;
 static int g_fb_stride;
 static uint32_t g_fb_format;
 static int g_client_count;
+static int g_had_client;
 static int g_z_counter;
 static int g_graphics_active;
 static int g_tty_raw;
@@ -1065,6 +1067,7 @@ static void handle_get_geometry(Client *client, const unsigned char *r) {
     uint32_t id = wnk_get32(r + 4);
     Window *window = find_window(id);
     if (id == WNK_X11_ROOT_ID) {
+        reply[1] = 32; /* depth */
         wnk_put32(reply + 8, WNK_X11_ROOT_ID);
         wnk_put16(reply + 16, (unsigned)g_fb_width);
         wnk_put16(reply + 18, (unsigned)g_fb_height);
@@ -1375,6 +1378,7 @@ static void handle_clear_area(Client *client, const unsigned char *r) {
     int height = (int)wnk_get16(r + 14);
     if (width == 0) width = window->width - x;
     if (height == 0) height = window->height - y;
+    if (width < 0 || height < 0) return;
     Surface surface = surface_for(window->id);
     fill_surface(surface, wnk_pack_rgb(g_fb_format, window->background),
                  x, y, width, height);
@@ -1804,6 +1808,7 @@ static void read_keyboard(void) {
     unsigned char buffer[32];
     ssize_t got = read(0, buffer, sizeof(buffer));
     for (ssize_t i = 0; i < got; ++i) {
+        fprintf(stderr, "XSERVER-KEY %02x\n", buffer[i]);
         unsigned char byte = buffer[i];
         if (g_escape_len == 0) {
             if (byte == 0x1b) {
@@ -2162,9 +2167,17 @@ static void restore_console(void) {
 int main(void) {
     WnkFbInfo info;
     memset(&info, 0, sizeof(info));
-    if (syscall(SYS_FB_INFO, &info) != 0) return 1;
+    if (syscall(SYS_FB_INFO, &info) != 0) {
+        fprintf(stderr, "XSERVER-FAIL fb_info errno=%d\n", errno);
+        return 1;
+    }
     uintptr_t address = 0;
-    if (syscall(SYS_FB_MAP, &address) <= 0 || address == 0) return 1;
+    long map_result = syscall(SYS_FB_MAP, &address);
+    if (map_result <= 0 || address == 0) {
+        fprintf(stderr, "XSERVER-FAIL fb_map result=%ld addr=%lu errno=%d\n",
+               map_result, (unsigned long)address, errno);
+        return 1;
+    }
     g_fb = (uint32_t *)address;
     g_fb_width = (int)info.width;
     g_fb_height = (int)info.height;
@@ -2180,15 +2193,20 @@ int main(void) {
     g_mouse_y = g_fb_height / 2;
 
     int listener = socket(AF_UNIX, SOCK_STREAM, 0);
-    if (listener < 0) return 1;
+    if (listener < 0) {
+        fprintf(stderr, "XSERVER-FAIL socket errno=%d\n", errno);
+        return 1;
+    }
     struct sockaddr_un address_un;
     socklen_t address_length =
         wnk_x11_address(&address_un, WNK_X11_SOCKET_NAME);
     if (bind(listener, (struct sockaddr *)&address_un, address_length) != 0) {
+        fprintf(stderr, "XSERVER-FAIL bind errno=%d\n", errno);
         close(listener);
         return 1;
     }
     if (listen(listener, MAX_CLIENTS) != 0) {
+        fprintf(stderr, "XSERVER-FAIL listen errno=%d\n", errno);
         close(listener);
         return 1;
     }
@@ -2295,6 +2313,7 @@ int main(void) {
                             client->fd = -1;
                         } else {
                             ++g_client_count;
+                            g_had_client = 1;
                             if (g_client_count == 1) {
                                 if (!g_graphics_active) {
                                     if (ioctl(0, WNK_KDSETMODE,
@@ -2330,7 +2349,10 @@ int main(void) {
          * this is a cheap no-op. */
         composite();
 
-        if (g_client_count == 0) {
+        /* Exit only after we've actually served a session. Exiting when no
+         * client has connected yet would kill the server before a freshly
+         * spawned client (e.g. tinywm auto-starting xserver) can connect. */
+        if (g_had_client && g_client_count == 0) {
             restore_console();
             close(listener);
             return 0;

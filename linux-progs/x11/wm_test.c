@@ -27,6 +27,7 @@ int main(void) {
         return 1;
     }
     if (wm == 0) {
+        execl("/bin/tinywm", "tinywm", (char *)0);
         execl("/tinywm", "tinywm", (char *)0);
         _exit(127);
     }

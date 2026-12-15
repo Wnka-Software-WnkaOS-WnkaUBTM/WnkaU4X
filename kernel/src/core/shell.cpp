@@ -38,7 +38,6 @@
 #include "fs/initrd.h"
 #include "fs/vfs.h"
 #include "core/installer.h"
-#include "core/wpm.h"
 #include "module/kmodd.h"
 #include "core/config.h"
 #include "core/panic.h"
@@ -258,7 +257,8 @@ void command_help(char* args) {
         "  devices [alg]     device registry: hash|linear|bench\n"
         "  disk [cmd]        info; select <sdaN>; read/write <lba>\n"
         "  root rd|sda|sdaN   switch root: ram-disk or FAT32 disk/partition\n"
-        "  mkfs [-n N|-p N] [-y] [-l]  format disk/partition (see help text)\n"
+        "  chroot <dir>      change root directory\n"
+        "  mkfs [disk|part] [-n N|-p N] [-y] [-l]  format disk/partition\n"
         "  mount [dev] [dir] mount FAT32; dir -> mount point (/mnt/p2)\n"
         "  umount [dir]      detach the mounted FAT32 volume\n"        "  sync              flush FAT32 metadata/buffers to disk\n"
         "  lsblk             list the disk and its partitions\n"
@@ -2097,8 +2097,9 @@ void command_mkfs(char* args) {
         log::printf("No SATA disk available.\n");
         return;
     }
-    // Arguments: "-n N" create N GPT partitions; "-p N" format partition N;
-    // none: format the auto-detected volume (first partition / whole disk).
+    // Arguments: [disk|part] [-n N] [-p N] [-y] [-l]
+    // Examples: mkfs sda1 -y, mkfs sdb -n 2 -y, mkfs -p 2 -y
+    usize disk_index = block::selected();
     u32 part = 0;
     u32 create = 0;
     bool have_part = false;
@@ -2107,38 +2108,60 @@ void command_mkfs(char* args) {
     bool layout_flag = false;
     const char* p = args;
     while (p != nullptr && *p != '\0') {
-        while (*p == ' ') ++p;
-        if (*p != '-') break;
-        const char flag = p[1];
-        if (flag == 'y' || flag == 'Y') {
-            assume_yes = true;
-            p += 2;
-            continue;
-        }
-        if (flag == 'l' || flag == 'L') {
-            layout_flag = true;
-            p += 2;
-            continue;
-        }
-        if (flag == 'n' || flag == 'N' || flag == 'p' || flag == 'P') {
-            p += 2;
-            u64 v;
-            if (!parse_u64(p, v)) {
-                log::printf("Usage: mkfs [-n <count> | -p <part>] "
-                            "[-y] [-l]\n");
-                return;
+        while (*p == ' ' || *p == '\t') ++p;
+        if (*p == '\0') break;
+        if (*p == '-') {
+            const char flag = p[1];
+            if (flag == 'y' || flag == 'Y') {
+                assume_yes = true;
+                p += 2;
+                continue;
             }
-            if (flag == 'n' || flag == 'N') {
-                create = static_cast<u32>(v);
-                have_create = true;
-            } else {
-                part = static_cast<u32>(v);
-                have_part = true;
+            if (flag == 'l' || flag == 'L') {
+                layout_flag = true;
+                p += 2;
+                continue;
             }
-            continue;
+            if (flag == 'n' || flag == 'N' || flag == 'p' || flag == 'P') {
+                p += 2;
+                u64 v;
+                if (!parse_u64(p, v)) {
+                    log::printf("Usage: mkfs [disk|part] [-n <count> | -p <part>] [-y] [-l]\n");
+                    return;
+                }
+                if (flag == 'n' || flag == 'N') {
+                    create = static_cast<u32>(v);
+                    have_create = true;
+                } else {
+                    part = static_cast<u32>(v);
+                    have_part = true;
+                }
+                continue;
+            }
+            log::printf("Usage: mkfs [disk|part] [-n <count> | -p <part>] [-y] [-l]\n");
+            return;
         }
-        log::printf("Usage: mkfs [-n <count> | -p <part>] [-y] [-l]\n");
-        return;
+
+        // Positional target: sda, sda1, p2, etc.
+        char token[32];
+        usize token_len = 0;
+        while (*p != '\0' && *p != ' ' && *p != '\t' && token_len + 1 < sizeof(token)) {
+            token[token_len++] = *p++;
+        }
+        token[token_len] = '\0';
+        usize di = 0;
+        u32 pn = 0;
+        bool has_pn = false;
+        if (!parse_mount_device(token, strlen(token), di, pn, has_pn)) {
+            log::printf("mkfs: unknown target '%s'\n", token);
+            log::printf("Usage: mkfs [disk|part] [-n <count> | -p <part>] [-y] [-l]\n");
+            return;
+        }
+        disk_index = di;
+        if (has_pn && pn != 0) {
+            part = pn;
+            have_part = true;
+        }
     }
     if (have_create && have_part) {
         log::printf("mkfs: -n and -p cannot be combined.\n");
@@ -2156,14 +2179,34 @@ void command_mkfs(char* args) {
                       strcmp(answer, "YES") == 0;
     }
 
-    log::printf("WARNING: this will erase data!\n");
+    const block::BlockDevice* dev = block::at(disk_index);
+    if (dev == nullptr) {
+        log::printf("mkfs: no such disk\n");
+        return;
+    }
+    log::printf("Target: %s", dev->name);
+    if (have_part) log::printf(" partition %u", static_cast<unsigned>(part));
+    else if (have_create) log::printf(" (create %u partitions)", static_cast<unsigned>(create));
+    else log::printf(" (auto volume)");
+    log::printf("\nWARNING: this will erase data!\n");
+
+    if (!assume_yes) {
+        log::printf("Type 'yes' to format: ");
+        char answer[16];
+        read_confirmation(answer, sizeof(answer));
+        if (strcmp(answer, "yes") != 0 && strcmp(answer, "YES") != 0) {
+            log::printf("mkfs: cancelled\n");
+            return;
+        }
+    }
+
     bool ok;
     if (have_create) {
-        ok = fat32::create_partitions(block::selected(), create, make_layout);
+        ok = fat32::create_partitions(disk_index, create, make_layout);
     } else if (have_part) {
-        ok = fat32::format_partition(block::selected(), part);
+        ok = fat32::format_partition(disk_index, part);
     } else {
-        ok = fat32::format(block::selected());
+        ok = fat32::format(disk_index);
     }
     if (!ok) {
         log::printf("mkfs failed.\n");
@@ -2243,6 +2286,29 @@ void command_root(char* args) {
         }
     }
     log::printf("Usage: root rd|sda|sdaN|pN\n");
+}
+
+void command_chroot(char* args) {
+    char* path = skip_spaces(args);
+    if (path == nullptr || *path == '\0') {
+        log::printf("usage: chroot <dir>\n");
+        return;
+    }
+    if (!users::require(users::Level::Root)) {
+        log::printf("chroot: permission denied\n");
+        return;
+    }
+    vfs::Node* node = vfs::resolve(path);
+    if (node == nullptr || node->type != vfs::NodeType::Directory) {
+        log::printf("chroot: '%s' is not a directory\n", path);
+        return;
+    }
+    vfs::switch_root(node);
+    if (vfs::current_directory() != node) {
+        log::printf("chroot: failed to switch root\n");
+        return;
+    }
+    log::printf("chroot: root is now %s\n", path);
 }
 
 void command_df(char* args) {
@@ -3140,7 +3206,7 @@ bool parse_install_account(const char* spec, InstallAccount& out, char* error, u
         error[error_cap - 1] = '\0';
         return false;
     }
-    // format: level:name:password
+    // format: level:name:password (password may be empty for user/lite-user)
     const char* first = strchr(spec, ':');
     const char* second = first != nullptr ? strchr(first + 1, ':') : nullptr;
     if (first == nullptr || second == nullptr || strchr(second + 1, ':') != nullptr) {
@@ -3153,7 +3219,7 @@ bool parse_install_account(const char* spec, InstallAccount& out, char* error, u
     const usize pass_len = strlen(second + 1);
     if (level_len == 0 || level_len + 1 > sizeof(out.level) ||
         name_len == 0 || name_len + 1 > sizeof(out.name) ||
-        pass_len == 0 || pass_len + 1 > sizeof(out.password)) {
+        pass_len + 1 > sizeof(out.password)) {
         strncpy(error, "account field too long/empty", error_cap - 1);
         error[error_cap - 1] = '\0';
         return false;
@@ -3174,25 +3240,6 @@ bool parse_install_account(const char* spec, InstallAccount& out, char* error, u
     return true;
 }
 
-
-static void command_wpm(char* args) {
-    // tokenize args into argv (simple whitespace split, no quoting)
-    char* argv[32];
-    int argc = 0;
-    argv[argc++] = const_cast<char*>("wpm");
-    char* p = args;
-    while (p && *p != '\0') {
-        while (*p == ' ' || *p == '\t') ++p;
-        if (*p == '\0') break;
-        argv[argc++] = p;
-        if (argc >= 31) break;
-        while (*p != '\0' && *p != ' ' && *p != '\t') ++p;
-        if (*p == '\0') break;
-        *p++ = '\0';
-    }
-    argv[argc] = nullptr;
-    wpm::run(argc, argv);
-}
 void command_install(char* args) {
     if (diskops::active()) {
         const diskops::State s = diskops::snapshot();
@@ -3204,12 +3251,8 @@ void command_install(char* args) {
     char* p = skip_spaces(args);
     if (*p == '\0') {
         log::printf("Usage: install <disk> [-y] [-n data-partitions] [-u level:name:password] [-a active-name]\n");
-        log::printf("       install <disk> --update [-y]   (update system files, keep users/data)\n");
-        log::printf("Options: --dry-run  --esp-only  --data-only  --keep-cfg|--reset-cfg\n");
-        log::printf("         --no-backup  --esp <n>  --data <n>\n");
         log::printf("Example: install sda -y -u root:alice:rootpass123 -u user:bob:bobpass123 -a alice\n");
-        log::printf("         install sda -y -n 2  (ESP + two data partitions)\n");
-        log::printf("         install sda --update -y  (safe update, no format)\n\n");
+        log::printf("         install sda -y -n 2  (ESP + two data partitions)\n\n");
         print_partitions(block::selected());
         return;
     }
@@ -3223,14 +3266,6 @@ void command_install(char* args) {
     token[token_len] = '\0';
 
     bool assume_yes = false;
-    bool do_update = false;
-    bool dry_run = false;
-    bool esp_only = false;
-    bool data_only = false;
-    bool keep_cfg = true;
-    bool no_backup = false;
-    u32 esp_part = 1;
-    u32 data_part = 2;
     u32 data_partitions = 1;
     InstallAccount accounts[8];
     usize account_count = 0;
@@ -3240,12 +3275,6 @@ void command_install(char* args) {
     for (;;) {
         p = skip_spaces(p);
         if (*p == '\0') break;
-        if ((p[0] == '-' && p[1] == '-' && p[2] == 'u' && p[3] == 'p' && p[4] == 'd' && p[5] == 'a' && p[6] == 't' && p[7] == 'e' && (p[8] == '\0' || p[8] == ' ' || p[8] == '\t')) ||
-            (p[0] == '-' && p[1] == 'U' && (p[2] == '\0' || p[2] == ' ' || p[2] == '\t'))) {
-            do_update = true;
-            p += (p[1] == '-') ? 8 : 2;
-            continue;
-        }
         if (p[0] == '-' && p[1] == 'y' &&
             (p[2] == '\0' || p[2] == ' ' || p[2] == '\t')) {
             assume_yes = true;
@@ -3319,20 +3348,6 @@ void command_install(char* args) {
             p = value;
             continue;
         }
-        if (strcmp(p, "--dry-run") == 0) { dry_run = true; p += 8; continue; }
-        if (strcmp(p, "--esp-only") == 0) { esp_only = true; p += 10; continue; }
-        if (strcmp(p, "--data-only") == 0) { data_only = true; p += 11; continue; }
-        if (strcmp(p, "--reset-cfg") == 0) { keep_cfg = false; p += 11; continue; }
-        if (strcmp(p, "--keep-cfg") == 0) { keep_cfg = true; p += 10; continue; }
-        if (strcmp(p, "--no-backup") == 0) { no_backup = true; p += 11; continue; }
-        if (p[0]=='-'&&p[1]=='-'&&p[2]=='e'&&p[3]=='s'&&p[4]=='p'&&(p[5]=='\0'||p[5]==' '||p[5]=='\t')) {
-            const char* value = skip_spaces(p+5); u64 n=0; if(*value=='\0'||!parse_u64(value,n)||n==0||n>16){ log::printf("install: --esp needs partition number\\n"); set_status(1); return; }
-            esp_part = static_cast<u32>(n); while(*value && *value!=' ' && *value!='\t') ++value; p=const_cast<char*>(value); continue;
-        }
-        if (p[0]=='-'&&p[1]=='-'&&p[2]=='d'&&p[3]=='a'&&p[4]=='t'&&p[5]=='a'&&(p[6]=='\0'||p[6]==' '||p[6]=='\t')) {
-            const char* value = skip_spaces(p+6); u64 n=0; if(*value=='\0'||!parse_u64(value,n)||n==0||n>16){ log::printf("install: --data needs partition number\\n"); set_status(1); return; }
-            data_part = static_cast<u32>(n); while(*value && *value!=' ' && *value!='\t') ++value; p=const_cast<char*>(value); continue;
-        }
         log::printf("install: unknown option '%s'\n", p);
         set_status(1);
         return;
@@ -3377,45 +3392,6 @@ void command_install(char* args) {
 
     const block::BlockDevice* dev = block::at(disk_index);
     const u64 size_mb = dev->sector_count * 512 / (1024 * 1024);
-    if (do_update) {
-        installer::Options iopt;
-        iopt.dry_run = dry_run;
-        iopt.update_esp = !data_only;
-        iopt.update_data = !esp_only;
-        iopt.keep_cfg = keep_cfg;
-        iopt.backup = !no_backup;
-        iopt.esp_part = esp_part;
-        iopt.data_part = data_part;
-        log::printf("Target disk : %s (%llu MiB)\n", dev->name,
-                    static_cast<unsigned long long>(size_mb));
-        log::printf("Mode        : UPDATE%s (no repartition/format, preserves users/data)\n", dry_run ? " [DRY-RUN]" : "");
-        log::printf("Components  : %s%s%s\n", iopt.update_esp ? "ESP" : "", (iopt.update_esp&&iopt.update_data)?" + ":"", iopt.update_data ? "DATA" : "");
-        log::printf("Data cfg    : %s\n", iopt.keep_cfg ? "keep existing" : "overwrite");
-        log::printf("Backup      : %s\n", iopt.backup ? "enabled" : "disabled");
-        if (!assume_yes) {
-            log::printf("Type 'yes' to %s: ", dry_run ? "dry-run update" : "update");
-            char answer[16];
-            read_confirmation(answer, sizeof(answer));
-            if (strcmp(answer, "yes") != 0 && strcmp(answer, "YES") != 0) {
-                log::printf("install: cancelled\n");
-                set_status(1);
-                return;
-            }
-        }
-        auto progress = [](const char* phase, u32 percent, void*) {
-            log::printf("[install] %3u%%  %s\n",
-                        static_cast<unsigned>(percent),
-                        phase != nullptr ? phase : "");
-        };
-        if (!installer::update(disk_index, progress, nullptr, &iopt)) {
-            log::printf("install: update failed\n");
-            set_status(1);
-            return;
-        }
-        log::printf("install: %s complete. %s\n", dry_run ? "dry-run" : "update", dry_run ? "No changes written." : "Reboot to start the updated system.");
-        return;
-    }
-
     log::printf("Target disk : %s (%llu MiB)\n", dev->name,
                 static_cast<unsigned long long>(size_mb));
     log::printf("Layout      : GPT, p1 ESP 128 MiB, %u DATA partition%s\n",
@@ -3504,15 +3480,9 @@ void command_install(char* args) {
         specs[i].active = accounts[i].active;
     }
 
-    installer::Options ioptInstall;
-    ioptInstall.dry_run = dry_run;
-    ioptInstall.backup = !no_backup;
-    ioptInstall.keep_cfg = keep_cfg;
-    ioptInstall.esp_part = esp_part;
-    ioptInstall.data_part = data_part;
     const bool ok = installer::install(disk_index, install_progress, nullptr,
                                        account_count > 0 ? specs : nullptr,
-                                       account_count, data_partitions, &ioptInstall);
+                                       account_count, data_partitions);
     if (!ok) {
         log::printf("install: FAILED\n");
         set_status(1);
@@ -3595,7 +3565,6 @@ const Command g_commands[] = {
     {"sh", command_source},
     {"source", command_source},
     {"install", command_install},
-    {"wpm", command_wpm},
     {"spawn", command_spawn},
     {"tasks", command_tasks},
     {"ps", command_ps},
@@ -3614,6 +3583,7 @@ const Command g_commands[] = {
     {"login", command_login},
     {"logout", command_logout},
     {"config", command_config},
+    {"chroot", command_chroot},
     {"pci", command_pci},
     {"devices", command_devices},
     {"disk", command_disk},
@@ -3969,7 +3939,6 @@ void command_login(char* args) {
     name[name_length] = '\0';
 
     char password[users::PASSWORD_CAPACITY + 1];
-    password[0] = '\0';
     p = skip_spaces(p);
     if (*p != '\0') {
         usize length = 0;
@@ -3979,7 +3948,7 @@ void command_login(char* args) {
         }
         password[length] = '\0';
     } else {
-        log::printf("Password: ");
+        log::printf("password: ");
         read_secret(password, sizeof(password));
     }
 
@@ -4022,6 +3991,49 @@ void handle_line() {
 } // namespace
 
 namespace shell {
+
+void run_attached() {
+    // Same command engine as the console shell, but stdin/stdout are the PTY
+    // inherited from wnka-term (see SYS_WNKA_SHELL).  log::printf/keyboard::
+    // getchar are redirected for this task, so every builtin works here too.
+    log::printf("WnShellUX 0.01 — WnkaU4X terminal shell\n");
+    log::printf("Type 'help' for a list of commands.\n");
+
+    char line[1024];
+    for (;;) {
+        log::printf("WnShellUX 0.01:/> ");
+        usize length = 0;
+        for (;;) {
+            int input = read_char();
+            if (input < 0) {
+                asm volatile("hlt" : : : "memory");
+                continue;
+            }
+            const char c = static_cast<char>(input);
+            if (c == '\r' || c == '\n') {
+                log::printf("\n");
+                break;
+            }
+            if (c == '\b' || static_cast<u8>(c) == 0x7f) {
+                if (length != 0) {
+                    --length;
+                    log::printf("\b \b");
+                }
+                continue;
+            }
+            if (static_cast<u8>(c) < ' ') continue;
+            if (length + 1 < sizeof(line)) line[length++] = c;
+        }
+        line[length] = '\0';
+
+        char* command = skip_spaces(line);
+        if (strcmp(command, "exit") == 0 || strcmp(command, "quit") == 0) {
+            log::printf("\n");
+            return;
+        }
+        (void)execute(line);
+    }
+}
 
 WNK_NORETURN void run() {
     // Boot output has been drawing into the shadow framebuffer; present it

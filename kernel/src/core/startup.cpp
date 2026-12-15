@@ -11,7 +11,8 @@ namespace startup {
 namespace {
 
 bool is_live_media() {
-    return vfs::resolve("/install_files/payload") != nullptr;
+    return vfs::resolve("/install_files/payload") != nullptr ||
+           vfs::resolve("/install_files") != nullptr;
 }
 
 bool has_installed_marker_at(const char* mount_path) {

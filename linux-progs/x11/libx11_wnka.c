@@ -18,6 +18,7 @@
 #include <errno.h>
 #include <poll.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
@@ -302,7 +303,10 @@ static int connect_server(void) {
 static void spawn_server(void) {
     pid_t child = fork();
     if (child == 0) {
+        execl("/bin/xserver", "xserver", (char *)NULL);
         execl("/xserver", "xserver", (char *)NULL);
+        execl("/mnt/data/bin/xserver", "xserver", (char *)NULL);
+        execl("/programs/xserver", "xserver", (char *)NULL);
         _exit(127);
     }
     if (child > 0) g_server_pid = child;
@@ -323,17 +327,8 @@ Display *XOpenDisplay(const char *display_name) {
     memset(&g_display, 0, sizeof(g_display));
     g_display.fd = -1;
 
-    WnkFbInfo info;
-    memset(&info, 0, sizeof(info));
-    if (syscall(SYS_FB_INFO, &info) != 0) return NULL;
-    uintptr_t screen = 0;
-    if (syscall(SYS_FB_MAP, &screen) <= 0 || screen == 0) return NULL;
-    g_display.fb = info;
-    g_display.screen = (uint32_t *)screen;
-    g_display.width = (int)info.width;
-    g_display.height = (int)info.height;
-    g_display.stride = (int)info.stride;
-
+    /* Spawn the server before mapping the framebuffer: fork copies the whole
+     * address space, and the server maps the framebuffer itself anyway. */
     int fd = connect_server();
     if (fd < 0) {
         spawn_server();
@@ -342,7 +337,32 @@ Display *XOpenDisplay(const char *display_name) {
             fd = connect_server();
         }
     }
-    if (fd < 0) return NULL;
+    if (fd < 0) {
+        printf("X11-FAIL connect errno=%d (xserver path /bin, /, "
+               "/mnt/data/bin, /programs)\n", errno);
+        return NULL;
+    }
+
+    WnkFbInfo info;
+    memset(&info, 0, sizeof(info));
+    if (syscall(SYS_FB_INFO, &info) != 0) {
+        printf("X11-FAIL fb_info errno=%d\n", errno);
+        close(fd);
+        return NULL;
+    }
+    uintptr_t screen = 0;
+    long map_result = syscall(SYS_FB_MAP, &screen);
+    if (map_result <= 0 || screen == 0) {
+        printf("X11-FAIL fb_map result=%ld addr=%lu errno=%d\n",
+               map_result, (unsigned long)screen, errno);
+        close(fd);
+        return NULL;
+    }
+    g_display.fb = info;
+    g_display.screen = (uint32_t *)screen;
+    g_display.width = (int)info.width;
+    g_display.height = (int)info.height;
+    g_display.stride = (int)info.stride;
 
     unsigned char setup[12];
     memset(setup, 0, sizeof(setup));
@@ -350,12 +370,15 @@ Display *XOpenDisplay(const char *display_name) {
     wnk_put16(setup + 2, WNK_X11_PROTOCOL_MAJOR);
     wnk_put16(setup + 4, WNK_X11_PROTOCOL_MINOR);
     if (write(fd, setup, sizeof(setup)) != (ssize_t)sizeof(setup)) {
+        printf("X11-FAIL setup-write errno=%d\n", errno);
         close(fd);
         return NULL;
     }
 
     unsigned char header[40];
     if (!read_exact(fd, header, sizeof(header)) || header[0] != 1) {
+        printf("X11-FAIL setup-reply header0=%u errno=%d\n",
+               (unsigned)header[0], errno);
         close(fd);
         return NULL;
     }

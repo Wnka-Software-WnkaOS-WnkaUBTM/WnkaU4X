@@ -407,12 +407,17 @@ extern "C" WNK_NORETURN void _kernel_entry(wnk::BootInfo* raw) {
 
     // If this disk is an installed WnkaOS system, switch root to DATA p2.
     // On live install media this is skipped and the ramdisk remains root.
-    startup::adopt_installed_root();
-
-    // Mount or accept the persistent account store, then cache the active-user
-    // config before authentication (non-root sessions may not read /sys/users).
-    users::mount_store();
-    users::load_boot_config();
+    const bool live_media = vfs::resolve("/install_files/payload") != nullptr ||
+                            vfs::resolve("/install_files") != nullptr;
+    if (!live_media) {
+        startup::adopt_installed_root();
+        // Mount or accept the persistent account store, then cache the active-user
+        // config before authentication (non-root sessions may not read /sys/users).
+        users::mount_store();
+        users::load_boot_config();
+    } else {
+        log::printf("[startup] live media: disk/users passthrough disabled\n");
+    }
 
     /*
 

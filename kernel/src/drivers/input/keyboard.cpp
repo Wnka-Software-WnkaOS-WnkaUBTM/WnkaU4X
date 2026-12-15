@@ -2,6 +2,8 @@
 #include "arch/arch.h"
 #include "arch/io.h"
 #include "drivers/usb_hid.h"
+#include "task/task.h"
+#include "user/syscall.h"
 
 namespace {
 
@@ -87,6 +89,17 @@ void init() {
 }
 
 int getchar() {
+    // WnShellUX inside TinyWM: the in-kernel shell reads its line discipline
+    // from the PTY slave inherited from wnka-term instead of the console.
+    if (syscall::g_shell_bridge_active) {
+        task::Task* self = task::current();
+        if (self != nullptr && self->shell_attached && self->shell_in_fd >= 0) {
+            unsigned char byte = 0;
+            const i64 got = syscall::kernel_fd_read(self->shell_in_fd, &byte, 1);
+            if (got == 1) return static_cast<int>(byte);
+            return -1;
+        }
+    }
     // USB HID reports are delivered by polling (there is no interrupt
     // endpoint IRQ path yet). Do it here so every consumer - login prompts,
     // the shell, TTY reads, user-space stdin and the editor - sees a USB
@@ -98,7 +111,14 @@ int getchar() {
     return static_cast<int>(static_cast<u8>(c));
 }
 
-bool available() { return g_head != g_tail; }
+bool available() {
+    // USB HID has no interrupt endpoint here: reports are only fetched by
+    // polling.  getchar() already does this, but poll()/select() on stdin only
+    // calls available().  Without this a real QEMU window's USB keyboard never
+    // wakes the X server (serial input masked the bug in headless tests).
+    usb::hid::poll_input();
+    return g_head != g_tail;
+}
 
 bool check_ctrl_c() {
     bool pending = g_ctrl_c_pending;

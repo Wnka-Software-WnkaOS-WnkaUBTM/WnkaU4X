@@ -1,10 +1,11 @@
 /* Wnka-Software | MIT License | Copyright (c) 2026 Wnka-Software */
 /* wnka-term: small st-style terminal for the WnkaOS X11 layer.
  *
- * The client owns a kernel pty master, runs /busybox sh on the slave side and
- * renders a VT100/ANSI screen into an X11 window with the built-in 8x16 VGA
- * font.  Key presses are translated to bytes with XLookupString and written
- * back to the pty, so the shell's own line discipline handles echo/editing.
+ * The client owns a kernel pty master, runs WnShellUX 0.01 (the native WnkaU4X
+ * shell) on the slave side and renders a VT100/ANSI screen into an X11 window
+ * with the built-in 8x16 VGA font.  Key presses are translated to bytes with
+ * XLookupString and written back to the pty, so the shell's own line discipline
+ * handles echo/editing.
  *
  * It is deliberately close to st's structure: a cell grid, a small escape
  * sequence state machine and a select/poll loop over the pty and X socket. */
@@ -18,6 +19,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -29,6 +31,10 @@
 #endif
 #ifndef TIOCSWINSZ
 #define TIOCSWINSZ 0x5414UL
+#endif
+/* WnkaOS-only syscall: run the in-kernel WnShellUX session on the PTY. */
+#ifndef SYS_WNKA_SHELL
+#define SYS_WNKA_SHELL 1104
 #endif
 
 #define COLS 80
@@ -506,7 +512,9 @@ static pid_t spawn_shell(const char *slave_path, int master) {
         _exit(127);
     }
     if (slave > 2) close(slave);
-    execl("/busybox", "busybox", "sh", (char *)NULL);
+    /* Run the real WnkaU4X shell from kernel/src/core/shell.cpp with its
+     * input/output bound to this PTY slave.  No BusyBox ash, no second ELF. */
+    (void)syscall(SYS_WNKA_SHELL, 0, 1);
     _exit(127);
 }
 

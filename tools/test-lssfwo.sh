@@ -62,7 +62,7 @@ vars=${OVMF_VARS:-/usr/share/edk2/x64/OVMF_VARS.4m.fd}
 # diverged (-cpu max only here), which hid the #UD in an ordinary boot.
 qemuflags=${QEMUFLAGS:-$(make -s -C "$root" print-qemuflags)}
 
-make -C "$root" image >/dev/null
+make -C "$root" image MEDIA_SMP=true >/dev/null
 cp -f "$vars" "$root/build/OVMF_VARS.fd"
 
 out=$(mktemp)
@@ -461,11 +461,11 @@ check_plain 'OS        : WnkaU4X (build) ppav (pre-pre-alpha-version)' \
 check_plain 'Bootloader: WnkaUBTM' 'fetch reports WnkaUBTM bootloader'
 check_plain 'Kernel    : Linux 6\.1\.0-wnka' 'fetch reads uname'
 check_plain 'Host      : wnka' 'fetch reads gethostname'
-if sed -e 's/\x1b\[[0-9;]*m//g' "$out" | grep -a -q 'WnkaOS 0.01v'; then
-    printf 'FAIL  no stale WnkaOS 0.0.5v Direct label\n'
+if sed -e 's/\x1b\[[0-9;]*m//g' "$out" | grep -a -q 'WnkaOS 0.02v'; then
+    printf 'FAIL  no stale WnkaOS 0.02v Direct label\n'
     fail=1
 else
-    printf 'PASS  no stale WnkaOS 0.0.5v Direct label\n'
+    printf 'PASS  no stale WnkaOS 0.02v Direct label\n'
 fi
 for name in dev-null-open dev-null-write dev-null-read dev-null-isatty-false \
              dev-zero-open dev-zero-read dev-zero-write-discard \
@@ -510,7 +510,7 @@ else
     printf 'FAIL  TCC links guest C against WBLibC and launches the native ELF\n'
     fail=1
 fi
-wc_count=$(grep -a -c '44 /README.txt' "$out" || true)
+wc_count=$(grep -a -c '45 /README.txt' "$out" || true)
 if [ "${wc_count:-0}" -ge 2 ]; then
     printf 'PASS  bare busybox resolves through /bin\n'
 else
@@ -526,7 +526,7 @@ else
 fi
 check 'Linux wnka .*WKernelU4X x86_64' 'busybox uname reads kernel utsname'
 check 'The archive is built by the top-level Makefile' 'busybox cat reads a file'
-check '44 /README.txt' 'busybox wc counts lines'
+check '45 /README.txt' 'busybox wc counts lines'
 check 'installer.wsh' 'busybox ls lists directory entries'
 check '-rw-r--r--    1 0        0  *[0-9][0-9]*' \
       'busybox ls -l reports file metadata'
@@ -547,7 +547,7 @@ check 'bb-echo-ok' 'busybox echo writes stdout'
 check 'zz-basename-probe' 'busybox basename handles a path'
 check '/zz-dirname-probe' 'busybox dirname handles a path'
 check '/cfg/sys/system.conf' 'busybox find walks directories'
-check '44 /mnt/bbtest-README.txt' 'busybox cp creates a file that wc can read'
+check '45 /mnt/bbtest-README.txt' 'busybox cp creates a file that wc can read'
 check '-rw-------' 'busybox chmod changes the mode reported by ls -l'
 # Regression: poll(2) used to be -ENOSYS, so BusyBox vi printed
 # "poll: Function not implemented" and could not wait for keypresses.  The

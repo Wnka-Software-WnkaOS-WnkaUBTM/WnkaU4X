@@ -99,6 +99,12 @@ struct Task {
     bool owns_process;       // false for CLONE_VM/vfork children (shared space)
     bool owns_fd_table;      // false for CLONE_FILES/vfork children
 
+    // Set by SYS_WNKA_SHELL: this task runs the in-kernel WnShellUX session
+    // with its input/output bound to the PTY inherited from wnka-term.
+    bool shell_attached;
+    int shell_in_fd;
+    int shell_out_fd;
+
     // Saved ring-3 state, copied to/from the legacy globals on each switch.
     // The 16 KiB stack is heap-allocated only for tasks that actually run
     // Linux programs; keeping it inline would make a 100k-slot task table

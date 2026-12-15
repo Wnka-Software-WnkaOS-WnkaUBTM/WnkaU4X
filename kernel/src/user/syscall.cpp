@@ -17,6 +17,7 @@
 #include "gfx/framebuffer.h"
 #include "ldssfwo/ldssfwo.h"
 #include "mm/mm.h"
+#include "shell/shell.h"
 #include "smp/smp.h"
 #include "task/task.h"
 
@@ -24,6 +25,8 @@ extern "C" void fork_child_resume(void);
 extern "C" void fork_child_exit(void);
 
 namespace syscall {
+
+volatile bool g_shell_bridge_active = false;
 
 // Copies to/from user memory after validating every byte against the active
 // process's page tables.  Shared with user::execve() via user/syscall.h.
@@ -2221,7 +2224,9 @@ i64 linux_sleep(u64 nanoseconds) {
     const u32 hz = timer::frequency();
     const u64 ticks = hz == 0 ? 0 : (nanoseconds / 1000000 * hz + 999) / 1000;
     const u64 until = timer::ticks() + ticks;
-    while (timer::ticks() < until) asm volatile("hlt");
+    // Sleep through the scheduler, not a bare hlt loop: a parent waiting for a
+    // freshly forked server must release its CPU so the child can reach execve.
+    while (timer::ticks() < until) task::sleep_ticks(1);
     return 0;
 }
 
@@ -2473,6 +2478,28 @@ i64 linux_getdents64(u64 fd, u64 buffer, u64 count) {
 
 } // namespace
 
+i64 kernel_fd_read(int fd, void* buffer, usize length) {
+    Descriptor* desc = descriptor(static_cast<u64>(fd));
+    if (desc == nullptr || desc->file->node == nullptr) return -1;
+    if (access_mode(*desc) == O_WRONLY) return -1;
+    if (vfs::is_device(desc->file->node)) {
+        return vfs::device_read(desc->file->node, static_cast<u8*>(buffer),
+                                length);
+    }
+    return -1;
+}
+
+i64 kernel_fd_write(int fd, const void* buffer, usize length) {
+    Descriptor* desc = descriptor(static_cast<u64>(fd));
+    if (desc == nullptr || desc->file->node == nullptr) return -1;
+    if (access_mode(*desc) == O_RDONLY) return -1;
+    if (vfs::is_device(desc->file->node)) {
+        return vfs::device_write(desc->file->node,
+                                 static_cast<const u8*>(buffer), length);
+    }
+    return -1;
+}
+
 void handle(InterruptFrame* frame) {
     const u64 number = frame->rax;
     const u64 arg1 = frame->rdi;
@@ -2620,9 +2647,12 @@ i64 do_clone(u64 flags, u64 child_stack, u64 parent_tid, u64 child_tid, u64 tls,
 
     task::Task* parent = task::current();
     if (parent == nullptr || !parent->is_user_task) return -EPERM;
-    // A forked child has not chosen a program priority yet; it starts at Idle
-    // and execve() raises it to Normal only for a BusyBox applet.
-    task::Task* child = task::allocate(task::Priority::Idle);
+    // A forked child must be able to run before it can execve() and choose a
+    // program priority.  Inheriting the parent's priority keeps an interactive
+    // parent (for example the High-priority shell) from starving its own child
+    // on the same CPU.  execve() still applies the per-program priority once
+    // the new image is loaded.
+    task::Task* child = task::allocate(parent->priority);
     if (child == nullptr) return -EAGAIN;
     // Failure paths below reap the child explicitly; the timer must not touch
     // a half-built task on another CPU in the meantime.
@@ -3146,6 +3176,29 @@ void handle_linux(LinuxFrame* frame) {
         case SYS_LDSSFWO_LIST:  result = linux_ldssfwo_list(a1, a2); break;
         case SYS_LDSSFWO_OPEN:  result = linux_ldssfwo_open(a1, a2); break;
         case SYS_LDSSFWO_IOCTL: result = linux_ldssfwo_ioctl(a1, a2, a3); break;
+        case SYS_WNKA_SHELL: {                                           // 1104
+            task::Task* self = task::current();
+            Descriptor* in = descriptor(a1);
+            Descriptor* out = descriptor(a2);
+            if (self == nullptr || !self->is_user_task || in == nullptr ||
+                out == nullptr || in->file->node == nullptr ||
+                out->file->node == nullptr) {
+                result = -EBADF;
+                break;
+            }
+            self->shell_attached = true;
+            self->shell_in_fd = static_cast<int>(a1);
+            self->shell_out_fd = static_cast<int>(a2);
+            g_shell_bridge_active = true;
+            shell::run_attached(); // returns after `exit`
+            g_shell_bridge_active = false;
+            self->shell_attached = false;
+            self->shell_in_fd = -1;
+            self->shell_out_fd = -1;
+            user::terminate(0);
+            result = 0;
+            break;
+        }
         case SYS_MOUSE_STATE: {                                          // 1002
             struct WNK_PACKED MouseState {
                 i32 dx;

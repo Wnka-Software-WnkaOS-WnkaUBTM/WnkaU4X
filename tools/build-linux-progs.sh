@@ -46,7 +46,6 @@ gcc -static -O2 -Wall -Wextra -Werror -I"$x11_dir" \
 gcc -static -O2 -Wall -Wextra -Werror -I"$x11_dir" \
     -o "$root/initrd/programs/wnka-term" \
     "$x11_dir/wnka_term.c" "$x11_dir/build/libx11_wnka.a"
-
 gcc -static -O2 -o "$root/initrd/programs/ldssfwo-test" \
     "$root/linux-progs/ldssfwo_test.c"
 gcc -static -O2 -o "$root/initrd/programs/ldssfwo-rtc-fb-test" \

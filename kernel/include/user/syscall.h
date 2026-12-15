@@ -99,6 +99,20 @@ constexpr int SYS_LDSSFWO_LIST  = 1101;
 constexpr int SYS_LDSSFWO_OPEN  = 1102;
 constexpr int SYS_LDSSFWO_IOCTL = 1103;
 
+// Runs the in-kernel shell (WnShellUX) in the calling task, bound to the
+// supplied PTY descriptors.  Never returns to user space: the kernel shell's
+// command loop owns the task until `exit` is typed.
+constexpr int SYS_WNKA_SHELL  = 1104;
+
+// Set only while a task is inside the WnShellUX PTY bridge.  Early boot logs
+// must not touch per-CPU/task state through the redirect helpers.
+extern volatile bool g_shell_bridge_active;
+
+// Kernel-internal descriptor access for the shell PTY bridge.  Unlike the
+// user-facing read/write these take kernel buffers and accept device nodes.
+i64 kernel_fd_read(int fd, void* buffer, usize length);
+i64 kernel_fd_write(int fd, const void* buffer, usize length);
+
 // open() flags.
 constexpr int O_RDONLY    = 0;
 constexpr int O_WRONLY    = 1;
