@@ -1,0 +1,5 @@
+Wnka-Software | MIT License | Copyright (c) 2026 Wnka-Software
+Hello from the WKernelU4X initrd!
+
+This file is stored inside a USTAR archive, loaded by WnkaUBTM,
+and exposed to the kernel shell through the in-memory VFS.

@@ -1,0 +1,3 @@
+# Wnka-Software | MIT License | Copyright (c) 2026 Wnka-Software
+[build]
+target = "x86_64-unknown-uefi"

@@ -1,0 +1,15 @@
+# WKernelU4X System Installer
+clear
+echo ====================================
+echo       WKernelU4X System Installer
+echo ====================================
+echo
+lsblk
+echo
+set TARGET sda
+set PART1 sda1
+set PART2 sda2
+echo Select disk: $TARGET
+mkdir /mnt/sda1
+mkdir /mnt/sda2
+echo Installation directories ready.

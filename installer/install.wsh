@@ -1,0 +1,40 @@
+# WKernelU4X system installer (WSH script)
+# Every line is a normal shell command.  Variables use $NAME / ${NAME}.
+
+clear
+echo ====================================
+echo        WKernelU4X Installer
+echo ====================================
+echo
+lsblk
+echo
+set DISK sda
+set PARTS 2
+echo Target disk : ${DISK}
+echo Partitions  : ${PARTS}
+disk select ${DISK}
+echo
+echo WARNING: the target disk will be erased.
+echo Formatting and creating the GPT layout...
+mkfs -n $PARTS -y -l
+root rd
+
+echo Preparing mount points...
+mkdir /mnt/p1
+mkdir /mnt/p2
+mount ${DISK}1 /mnt/p1
+mount ${DISK}2 /mnt/p2
+
+echo Copying system files...
+cp /installer/system.info /mnt/p1/system.info
+cp /installer/readme.txt /mnt/p1/README.txt
+cp /installer/system.info /mnt/p1/bin/system.info
+write /mnt/p2/README.txt WKernelU4X data partition
+write /mnt/p1/INSTALLED WKernelU4X installer completed
+
+echo
+echo Installed root partition: ${DISK}1 (mounted at /mnt/p1)
+echo Installed data partition: ${DISK}2 (mounted at /mnt/p2)
+df
+echo
+echo Installation complete.

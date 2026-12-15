@@ -1,0 +1,22 @@
+# Wnka-Software | MIT License | Copyright (c) 2026 Wnka-Software
+# Build outputs
+/build/
+/boot/target/
+/boot/Cargo.lock
+
+# Local/editor
+.DS_Store
+*.swp
+*.swo
+*~
+.vscode/
+.idea/
+
+# Tooling temp
+/tools/bootsplash_conv
+
+# Bootloader build artifacts
+/bootloader/target/
+
+# Build number (local)
+/.build-number

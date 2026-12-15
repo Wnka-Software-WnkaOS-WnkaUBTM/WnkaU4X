@@ -1,0 +1,235 @@
+{
+  "main": {
+    "id": "f3c00486c15410b6",
+    "type": "split",
+    "children": [
+      {
+        "id": "4a08489be7d06923",
+        "type": "tabs",
+        "children": [
+          {
+            "id": "88354963e5ed3e74",
+            "type": "leaf",
+            "state": {
+              "type": "canvas",
+              "state": {
+                "file": "installer.canvas",
+                "viewState": {
+                  "x": 904.7448585731263,
+                  "y": -342.3954135845901,
+                  "zoom": -1.3368123319733418
+                }
+              },
+              "icon": "lucide-layout-dashboard",
+              "title": "installer"
+            }
+          },
+          {
+            "id": "f5d4bc9f692e0117",
+            "type": "leaf",
+            "state": {
+              "type": "markdown",
+              "state": {
+                "file": "file:/home/user/Загрузки/serenity-master/README.md",
+                "mode": "source",
+                "source": false
+              },
+              "icon": "lucide-file",
+              "title": "README"
+            }
+          }
+        ]
+      }
+    ],
+    "direction": "vertical"
+  },
+  "left": {
+    "id": "88f37636295e4252",
+    "type": "split",
+    "children": [
+      {
+        "id": "06e427cd06dbadee",
+        "type": "tabs",
+        "children": [
+          {
+            "id": "58d73ef16d71918c",
+            "type": "leaf",
+            "state": {
+              "type": "file-explorer",
+              "state": {
+                "sortOrder": "alphabetical",
+                "autoReveal": false,
+                "showSearch": false,
+                "searchQuery": ""
+              },
+              "icon": "lucide-folder-closed",
+              "title": "Файловый менеджер"
+            }
+          },
+          {
+            "id": "89291434691f178f",
+            "type": "leaf",
+            "state": {
+              "type": "search",
+              "state": {
+                "query": "",
+                "matchingCase": false,
+                "explainSearch": false,
+                "collapseAll": false,
+                "extraContext": false,
+                "sortOrder": "alphabetical"
+              },
+              "icon": "lucide-search",
+              "title": "Поиск"
+            }
+          },
+          {
+            "id": "fa5755ee3fa32ffa",
+            "type": "leaf",
+            "state": {
+              "type": "bookmarks",
+              "state": {
+                "showSearch": false,
+                "searchQuery": ""
+              },
+              "icon": "lucide-bookmark",
+              "title": "Закладки"
+            }
+          }
+        ]
+      }
+    ],
+    "direction": "horizontal",
+    "width": 300
+  },
+  "right": {
+    "id": "17c474cb651e122a",
+    "type": "split",
+    "children": [
+      {
+        "id": "b6e94ee74a5a7159",
+        "type": "tabs",
+        "children": [
+          {
+            "id": "a19578a6d33cb5f7",
+            "type": "leaf",
+            "state": {
+              "type": "backlink",
+              "state": {
+                "file": "installer.canvas",
+                "collapseAll": false,
+                "extraContext": false,
+                "sortOrder": "alphabetical",
+                "showSearch": false,
+                "searchQuery": "",
+                "backlinkCollapsed": false,
+                "unlinkedCollapsed": true
+              },
+              "icon": "links-coming-in",
+              "title": "Обратные ссылки"
+            }
+          },
+          {
+            "id": "f2a15b294b1bda34",
+            "type": "leaf",
+            "state": {
+              "type": "outgoing-link",
+              "state": {
+                "file": "installer.canvas",
+                "linksCollapsed": false,
+                "unlinkedCollapsed": true
+              },
+              "icon": "links-going-out",
+              "title": "Исходящие ссылки"
+            }
+          },
+          {
+            "id": "258c2674e153799f",
+            "type": "leaf",
+            "state": {
+              "type": "tag",
+              "state": {
+                "sortOrder": "frequency",
+                "useHierarchy": true,
+                "showSearch": false,
+                "searchQuery": ""
+              },
+              "icon": "lucide-tags",
+              "title": "Теги"
+            }
+          },
+          {
+            "id": "1e83be9c5da478de",
+            "type": "leaf",
+            "state": {
+              "type": "all-properties",
+              "state": {
+                "sortOrder": "frequency",
+                "showSearch": false,
+                "searchQuery": ""
+              },
+              "icon": "lucide-archive",
+              "title": "Все свойства"
+            }
+          },
+          {
+            "id": "6770aaf62ace0be3",
+            "type": "leaf",
+            "state": {
+              "type": "outline",
+              "state": {
+                "file": "installer.canvas",
+                "followCursor": false,
+                "showSearch": false,
+                "searchQuery": ""
+              },
+              "icon": "lucide-list",
+              "title": "Структура"
+            }
+          }
+        ]
+      }
+    ],
+    "direction": "horizontal",
+    "width": 300,
+    "collapsed": true
+  },
+  "left-ribbon": {
+    "hiddenItems": {
+      "switcher:Меню быстрого перехода": false,
+      "graph:Граф": false,
+      "canvas:Создать новый холст": false,
+      "daily-notes:Сегодняшняя заметка": false,
+      "templates:Вставить шаблон": false,
+      "command-palette:Открыть палитру команд": false,
+      "bases:Создать новую базу": false
+    }
+  },
+  "active": "88354963e5ed3e74",
+  "lastOpenFiles": [
+    "Без названия.canvas",
+    "Время в системе.md",
+    "installer.canvas",
+    "file:/home/user/Загрузки/serenity-master/README.md",
+    "FB.md",
+    "X11.md",
+    "LDSSFWO.md",
+    "WKernelU4X.md",
+    "Ring 3.md",
+    "LSSFWO.md",
+    "TinyWM.md",
+    "Драйвера вендоров (в будушем).md",
+    "подпеси времени файлов.md",
+    "сертификаты для браузеров.md",
+    "RTC.md",
+    "Wnka Програмы.md",
+    "SH.md",
+    "User-Spase.md",
+    "Wnka-Terminal.md",
+    "PS2.md",
+    "Xlib.md",
+    "WComTor.md",
+    "Добро пожаловать.md",
+    "Без названия"
+  ]
+}
