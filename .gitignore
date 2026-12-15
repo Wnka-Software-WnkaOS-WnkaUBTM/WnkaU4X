@@ -20,3 +20,7 @@
 
 # Build number (local)
 /.build-number
+
+# Personal/local (do not publish)
+/Wnka/
+/sum.c

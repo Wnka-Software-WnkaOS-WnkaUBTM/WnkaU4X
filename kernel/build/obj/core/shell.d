@@ -15,9 +15,9 @@ build/obj/core/shell.o: src/core/shell.cpp include/shell/shell.h \
  include/sysdev/sysdev.h include/drivers/cpu.h include/drivers/rtc.h \
  include/fs/fat32.h include/fs/vfs.h include/core/error.h \
  include/fs/initrd.h include/core/installer.h include/core/users.h \
- include/module/kmodd.h include/core/config.h include/core/panic.h \
- include/user/user.h include/arch/paging.h include/device/block.h \
- include/editor/editor.h
+ include/core/wpm.h include/module/kmodd.h include/core/config.h \
+ include/core/panic.h include/user/user.h include/arch/paging.h \
+ include/device/block.h include/editor/editor.h
 include/shell/shell.h:
 include/core/types.h:
 include/arch/arch.h:
@@ -62,6 +62,7 @@ include/core/error.h:
 include/fs/initrd.h:
 include/core/installer.h:
 include/core/users.h:
+include/core/wpm.h:
 include/module/kmodd.h:
 include/core/config.h:
 include/core/panic.h:

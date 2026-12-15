@@ -827,36 +827,205 @@ void format_prompt(const char* user, Level level, const char* shell_template,
     out[copy_len] = '\0';
 }
 
+// Shows available accounts (helpful when more than one).
+static bool list_available_accounts() {
+    StoreGuard guard;
+    refresh_store_base();
+    bool any = false;
+    static const Level levels[] = {Level::Root, Level::User, Level::LiteUser,
+                                   Level::Wss};
+    for (Level level : levels) {
+        char path[PATH_CAPACITY];
+        if (!join(g_store_base, level_group(level), path, sizeof(path))) continue;
+        vfs::Node* directory = vfs::resolve(path);
+        if (directory == nullptr || directory->type != vfs::NodeType::Directory) continue;
+        for (vfs::Node* child = directory->first_child; child != nullptr;
+             child = child->next_sibling) {
+            if (child->type != vfs::NodeType::File) continue;
+            const usize length = strlen(child->name);
+            if (length > 4 && strcmp(child->name + length - 4, ".usr") == 0) {
+                if (!any) {
+                    log::printf("Available accounts:\n");
+                    any = true;
+                }
+                char user[NAME_CAPACITY];
+                usize n = length - 4;
+                if (n + 1 > sizeof(user)) n = sizeof(user) - 1;
+                memcpy(user, child->name, n);
+                user[n] = '\0';
+                log::printf("  %s (%s)\n", user, level_name(level));
+            }
+        }
+    }
+    return any;
+}
+
+static bool write_boot_config_file(const char* user, Level level,
+                                   const char* shell) {
+    char path[PATH_CAPACITY];
+    if (!join(STORE_PATH, "config/users/configu.cfg", path, sizeof(path))) {
+        return false;
+    }
+    // Ensure parent directories exist best-effort.
+    (void)vfs::create_directory("/sys/users");
+    (void)vfs::create_directory("/sys/users/config");
+    (void)vfs::create_directory("/sys/users/config/users");
+
+    char content[256];
+    usize n = 0;
+    auto put = [&](const char* s) {
+        while (s && *s && n + 1 < sizeof(content)) content[n++] = *s++;
+    };
+    put("# WnkaOS active user configuration\n");
+    put("USER="); put(user); put("\n");
+    put("GROUP="); put(level_name(level)); put("\n");
+    put("SHELL="); put(shell ? shell : "#"); put("\n");
+    content[n] = '\0';
+    return vfs::write_file_external(path,
+                                    reinterpret_cast<const u8*>(content), n);
+}
+
+static void first_boot_account_tui() {
+    log::printf("\n========================================\n");
+    log::printf("  WnkaOS — First boot account setup\n");
+    log::printf("========================================\n");
+    log::printf("No accounts were found on this system.\n");
+    log::printf("Create at least one user before logging in.\n\n");
+
+    bool created_any = false;
+    char auto_user[NAME_CAPACITY] = {};
+    Level auto_level = Level::LiteUser;
+
+    for (;;) {
+        if (!created_any) {
+            log::printf("Create first user account.\n");
+        } else {
+            log::printf("Create another account? (y/n): ");
+            char ans[16];
+            read_line(ans, sizeof(ans), false);
+            if (ans[0] == 'n' || ans[0] == 'N' || ans[0] == '\0') break;
+        }
+
+        char name[NAME_CAPACITY];
+        log::printf("User name: ");
+        read_line(name, sizeof(name), false);
+        if (name[0] == '\0') {
+            log::printf("Empty name, try again.\n");
+            continue;
+        }
+        if (!valid_name(name)) {
+            log::printf("Invalid name (use a-z A-Z 0-9 - _ .).\n");
+            continue;
+        }
+
+        log::printf("Level (root/user/lite-user/wss): ");
+        char lvl[32];
+        read_line(lvl, sizeof(lvl), false);
+        Level level = Level::User;
+        if (!level_from_name(lvl, level)) {
+            log::printf("Unknown level, defaulting to user.\n");
+            level = Level::User;
+        }
+
+        char password[PASSWORD_CAPACITY + 1];
+        password[0] = '\0';
+        if (level == Level::Wss) {
+            log::printf("Password (exactly 12 chars): ");
+            read_line(password, sizeof(password), true);
+            if (strlen(password) != 12) {
+                log::printf("wss password must be exactly 12 characters.\n");
+                continue;
+            }
+        } else if (level == Level::Root) {
+            log::printf("Password (min 4, letters+digits): ");
+            read_line(password, sizeof(password), true);
+            if (strlen(password) < 4) {
+                log::printf("root password must be at least 4 characters.\n");
+                continue;
+            }
+        } else {
+            log::printf("Password (optional, press Enter for none): ");
+            read_line(password, sizeof(password), true);
+        }
+
+        char error[128];
+        error[0] = '\0';
+        if (!create_account(g_store_base, level, name, password,
+                            error, sizeof(error))) {
+            log::printf("Failed: %s\n", error[0] != '\0' ? error : "unknown");
+            continue;
+        }
+        log::printf("Account '%s' (%s) created.\n", name, level_name(level));
+        created_any = true;
+
+        log::printf("Set as auto-login user? (y/n): ");
+        char ans[16];
+        read_line(ans, sizeof(ans), false);
+        if (ans[0] == 'y' || ans[0] == 'Y') {
+            copy_text(auto_user, sizeof(auto_user), name);
+            auto_level = level;
+        }
+    }
+
+    if (!created_any) {
+        log::printf("No accounts created; continuing with unrestricted session.\n");
+        return;
+    }
+
+    // Write boot config for auto-login if one was chosen.
+    if (auto_user[0] != '\0') {
+        const char* shell = (auto_level == Level::Root || auto_level == Level::Wss) ? "#" : "~";
+        if (write_boot_config_file(auto_user, auto_level, shell)) {
+            g_boot_config = BootConfig{};
+            g_boot_config.loaded = true;
+            g_boot_config.valid = true;
+            g_boot_config.level = auto_level;
+            copy_text(g_boot_config.user, sizeof(g_boot_config.user), auto_user);
+            copy_text(g_boot_config.shell, sizeof(g_boot_config.shell), shell);
+            log::printf("Auto-login configured for '%s'.\n", auto_user);
+        } else {
+            log::printf("Warning: could not write auto-login config.\n");
+        }
+    }
+
+    log::printf("\nAccount setup complete.\n");
+}
+
 bool login_prompt() {
-    if (!accounts_present()) return true;
+    // No accounts at all: run first-boot user creation TUI.
+    if (!accounts_present()) {
+        first_boot_account_tui();
+        // After TUI, re-check: if accounts now exist, fall through to normal
+        // login; otherwise keep unrestricted session.
+        if (!accounts_present()) return true;
+    }
 
     // Config was loaded at boot (before auth) because /sys/users may not be
     // readable by non-root sessions.  If it is missing, try once now.
     if (!g_boot_config.loaded) load_boot_config();
 
-    log::printf("\nWnkaOS login\n");
+    // Auto-login: boot config names an existing account -> skip password.
+    if (g_boot_config.valid) {
+        log::printf("Welcome, %s (%s).\n", g_boot_config.user,
+                    level_name(g_boot_config.level));
+        g_session.authenticated = true;
+        g_session.level = g_boot_config.level;
+        copy_text(g_session.name, sizeof(g_session.name), g_boot_config.user);
+        return true;
+    }
+
+    // List available accounts (helpful when more than one).
+    list_available_accounts();
+
+    // Normal interactive login: WnkaOS User: / Password:
     for (;;) {
-        char password[PASSWORD_CAPACITY + 1];
-
-        if (g_boot_config.valid) {
-            log::printf("password: ");
-            read_line(password, sizeof(password), true);
-            if (login(g_boot_config.user, password)) {
-                log::printf("Welcome, %s (%s).\n", g_session.name,
-                            level_name(g_session.level));
-                return true;
-            }
-            log::printf("Login incorrect.\n");
-            sleep_ms(700);
-            continue;
-        }
-
         char name[NAME_CAPACITY];
-        log::printf("login: ");
+        log::printf("\nWnkaOS User: ");
         read_line(name, sizeof(name), false);
         if (name[0] == '\0') continue;
 
-        log::printf("password: ");
+        char password[PASSWORD_CAPACITY + 1];
+        log::printf("Password: ");
         read_line(password, sizeof(password), true);
 
         if (login(name, password)) {
@@ -888,9 +1057,22 @@ bool create_account(const char* base, Level level, const char* name,
         if (password_length != 12) {
             return fail("wss password must be exactly 12 characters");
         }
-    } else if (password_length < 8) {
-        return fail("password must be at least 8 characters");
+    } else if (level == Level::Root) {
+        if (password_length < 4) {
+            return fail("root password must be at least 4 characters");
+        }
+        bool has_letter = false;
+        bool has_digit = false;
+        for (usize i = 0; i < password_length; ++i) {
+            const char c = password[i];
+            if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) has_letter = true;
+            if (c >= '0' && c <= '9') has_digit = true;
+        }
+        if (!has_letter || !has_digit) {
+            return fail("root password must contain letters and digits");
+        }
     }
+    // user / lite-user: empty password allowed (no password).
     if (password_length > PASSWORD_CAPACITY) return fail("password too long");
 
     StoreGuard guard;

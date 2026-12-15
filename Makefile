@@ -18,7 +18,7 @@ INITRD_TAR   := build/initrd.tar
 # file list must be computed when the tar recipe runs.
 INITRD_FILES = $(shell cd $(INITRD_DIR) && find . -path './programs' -prune -o -type f -printf '%P\n' | sort)
 
-INSTALLER_DIR   := installer
+INSTALLER_DIR   := initrd
 WINST_DIR       := build/winst
 WINST_TAR       := build/winst.tar
 
@@ -216,8 +216,8 @@ image: kernel $(BOOT_EFI) user-programs linux-progs wblibc busybox as tcc \
 	cp -f $(BOOT_EFI) $(WINST_DIR)/payload/BOOTX64.EFI
 	cp -f $(KERNEL_ELF) $(WINST_DIR)/payload/kernel.elf
 	cp -f $(INITRD_TAR) $(WINST_DIR)/payload/initrd.tar
-	cp -f $(INSTALLER_DIR)/system.info $(WINST_DIR)/payload/system.info
-	cp -f $(INSTALLER_DIR)/readme.txt $(WINST_DIR)/payload/README.txt
+	cp -f initrd/etc/system.info $(WINST_DIR)/payload/system.info
+	printf 'WKernelU4X installer payload\n' > $(WINST_DIR)/payload/README.txt
 	printf 'time=1\nscreen=auto\ndebug=false\ninitrd=initrd.tar\nsmp=$(MEDIA_SMP)\n' \
 	    > $(WINST_DIR)/payload/boot.cfg
 	printf 'WKernelU4X installation payload\n\npayload/BOOTX64.EFI  UEFI bootloader\npayload/kernel.elf   kernel\npayload/initrd.tar   initial ram-disk\npayload/boot.cfg     installed-system boot configuration\npayload/system.info  release information\n' \
