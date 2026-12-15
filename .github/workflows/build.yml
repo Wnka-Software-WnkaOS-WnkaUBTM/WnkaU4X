@@ -1,0 +1,52 @@
+# Wnka-Software | MIT License | Copyright (c) 2026 Wnka-Software
+name: Build
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential \
+            make \
+            gcc \
+            g++ \
+            nasm \
+            mtools \
+            dosfstools \
+            xorriso \
+            qemu-system-x86 \
+            ovmf \
+            python3 \
+            clang \
+            lld \
+            llvm
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-uefi
+
+      - name: Build image
+        run: make -j4 image
+
+      - name: Upload image artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: wnka-u4x-image
+          path: |
+            build/esp.img
+            build/boot.cfg
+          if-no-files-found: warn
