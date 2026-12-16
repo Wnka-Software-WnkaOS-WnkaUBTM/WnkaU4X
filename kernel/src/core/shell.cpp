@@ -257,8 +257,7 @@ void command_help(char* args) {
         "  devices [alg]     device registry: hash|linear|bench\n"
         "  disk [cmd]        info; select <sdaN>; read/write <lba>\n"
         "  root rd|sda|sdaN   switch root: ram-disk or FAT32 disk/partition\n"
-        "  chroot <dir>      change root directory\n"
-        "  mkfs [disk|part] [-n N|-p N] [-y] [-l]  format disk/partition\n"
+        "  mkfs [-n N|-p N] [-y] [-l]  format disk/partition (see help text)\n"
         "  mount [dev] [dir] mount FAT32; dir -> mount point (/mnt/p2)\n"
         "  umount [dir]      detach the mounted FAT32 volume\n"        "  sync              flush FAT32 metadata/buffers to disk\n"
         "  lsblk             list the disk and its partitions\n"
@@ -2097,9 +2096,8 @@ void command_mkfs(char* args) {
         log::printf("No SATA disk available.\n");
         return;
     }
-    // Arguments: [disk|part] [-n N] [-p N] [-y] [-l]
-    // Examples: mkfs sda1 -y, mkfs sdb -n 2 -y, mkfs -p 2 -y
-    usize disk_index = block::selected();
+    // Arguments: "-n N" create N GPT partitions; "-p N" format partition N;
+    // none: format the auto-detected volume (first partition / whole disk).
     u32 part = 0;
     u32 create = 0;
     bool have_part = false;
@@ -2108,60 +2106,38 @@ void command_mkfs(char* args) {
     bool layout_flag = false;
     const char* p = args;
     while (p != nullptr && *p != '\0') {
-        while (*p == ' ' || *p == '\t') ++p;
-        if (*p == '\0') break;
-        if (*p == '-') {
-            const char flag = p[1];
-            if (flag == 'y' || flag == 'Y') {
-                assume_yes = true;
-                p += 2;
-                continue;
+        while (*p == ' ') ++p;
+        if (*p != '-') break;
+        const char flag = p[1];
+        if (flag == 'y' || flag == 'Y') {
+            assume_yes = true;
+            p += 2;
+            continue;
+        }
+        if (flag == 'l' || flag == 'L') {
+            layout_flag = true;
+            p += 2;
+            continue;
+        }
+        if (flag == 'n' || flag == 'N' || flag == 'p' || flag == 'P') {
+            p += 2;
+            u64 v;
+            if (!parse_u64(p, v)) {
+                log::printf("Usage: mkfs [-n <count> | -p <part>] "
+                            "[-y] [-l]\n");
+                return;
             }
-            if (flag == 'l' || flag == 'L') {
-                layout_flag = true;
-                p += 2;
-                continue;
+            if (flag == 'n' || flag == 'N') {
+                create = static_cast<u32>(v);
+                have_create = true;
+            } else {
+                part = static_cast<u32>(v);
+                have_part = true;
             }
-            if (flag == 'n' || flag == 'N' || flag == 'p' || flag == 'P') {
-                p += 2;
-                u64 v;
-                if (!parse_u64(p, v)) {
-                    log::printf("Usage: mkfs [disk|part] [-n <count> | -p <part>] [-y] [-l]\n");
-                    return;
-                }
-                if (flag == 'n' || flag == 'N') {
-                    create = static_cast<u32>(v);
-                    have_create = true;
-                } else {
-                    part = static_cast<u32>(v);
-                    have_part = true;
-                }
-                continue;
-            }
-            log::printf("Usage: mkfs [disk|part] [-n <count> | -p <part>] [-y] [-l]\n");
-            return;
+            continue;
         }
-
-        // Positional target: sda, sda1, p2, etc.
-        char token[32];
-        usize token_len = 0;
-        while (*p != '\0' && *p != ' ' && *p != '\t' && token_len + 1 < sizeof(token)) {
-            token[token_len++] = *p++;
-        }
-        token[token_len] = '\0';
-        usize di = 0;
-        u32 pn = 0;
-        bool has_pn = false;
-        if (!parse_mount_device(token, strlen(token), di, pn, has_pn)) {
-            log::printf("mkfs: unknown target '%s'\n", token);
-            log::printf("Usage: mkfs [disk|part] [-n <count> | -p <part>] [-y] [-l]\n");
-            return;
-        }
-        disk_index = di;
-        if (has_pn && pn != 0) {
-            part = pn;
-            have_part = true;
-        }
+        log::printf("Usage: mkfs [-n <count> | -p <part>] [-y] [-l]\n");
+        return;
     }
     if (have_create && have_part) {
         log::printf("mkfs: -n and -p cannot be combined.\n");
@@ -2179,34 +2155,14 @@ void command_mkfs(char* args) {
                       strcmp(answer, "YES") == 0;
     }
 
-    const block::BlockDevice* dev = block::at(disk_index);
-    if (dev == nullptr) {
-        log::printf("mkfs: no such disk\n");
-        return;
-    }
-    log::printf("Target: %s", dev->name);
-    if (have_part) log::printf(" partition %u", static_cast<unsigned>(part));
-    else if (have_create) log::printf(" (create %u partitions)", static_cast<unsigned>(create));
-    else log::printf(" (auto volume)");
-    log::printf("\nWARNING: this will erase data!\n");
-
-    if (!assume_yes) {
-        log::printf("Type 'yes' to format: ");
-        char answer[16];
-        read_confirmation(answer, sizeof(answer));
-        if (strcmp(answer, "yes") != 0 && strcmp(answer, "YES") != 0) {
-            log::printf("mkfs: cancelled\n");
-            return;
-        }
-    }
-
+    log::printf("WARNING: this will erase data!\n");
     bool ok;
     if (have_create) {
-        ok = fat32::create_partitions(disk_index, create, make_layout);
+        ok = fat32::create_partitions(block::selected(), create, make_layout);
     } else if (have_part) {
-        ok = fat32::format_partition(disk_index, part);
+        ok = fat32::format_partition(block::selected(), part);
     } else {
-        ok = fat32::format(disk_index);
+        ok = fat32::format(block::selected());
     }
     if (!ok) {
         log::printf("mkfs failed.\n");
@@ -2286,29 +2242,6 @@ void command_root(char* args) {
         }
     }
     log::printf("Usage: root rd|sda|sdaN|pN\n");
-}
-
-void command_chroot(char* args) {
-    char* path = skip_spaces(args);
-    if (path == nullptr || *path == '\0') {
-        log::printf("usage: chroot <dir>\n");
-        return;
-    }
-    if (!users::require(users::Level::Root)) {
-        log::printf("chroot: permission denied\n");
-        return;
-    }
-    vfs::Node* node = vfs::resolve(path);
-    if (node == nullptr || node->type != vfs::NodeType::Directory) {
-        log::printf("chroot: '%s' is not a directory\n", path);
-        return;
-    }
-    vfs::switch_root(node);
-    if (vfs::current_directory() != node) {
-        log::printf("chroot: failed to switch root\n");
-        return;
-    }
-    log::printf("chroot: root is now %s\n", path);
 }
 
 void command_df(char* args) {
@@ -3206,7 +3139,7 @@ bool parse_install_account(const char* spec, InstallAccount& out, char* error, u
         error[error_cap - 1] = '\0';
         return false;
     }
-    // format: level:name:password (password may be empty for user/lite-user)
+    // format: level:name:password
     const char* first = strchr(spec, ':');
     const char* second = first != nullptr ? strchr(first + 1, ':') : nullptr;
     if (first == nullptr || second == nullptr || strchr(second + 1, ':') != nullptr) {
@@ -3219,7 +3152,7 @@ bool parse_install_account(const char* spec, InstallAccount& out, char* error, u
     const usize pass_len = strlen(second + 1);
     if (level_len == 0 || level_len + 1 > sizeof(out.level) ||
         name_len == 0 || name_len + 1 > sizeof(out.name) ||
-        pass_len + 1 > sizeof(out.password)) {
+        pass_len == 0 || pass_len + 1 > sizeof(out.password)) {
         strncpy(error, "account field too long/empty", error_cap - 1);
         error[error_cap - 1] = '\0';
         return false;
@@ -3583,7 +3516,6 @@ const Command g_commands[] = {
     {"login", command_login},
     {"logout", command_logout},
     {"config", command_config},
-    {"chroot", command_chroot},
     {"pci", command_pci},
     {"devices", command_devices},
     {"disk", command_disk},

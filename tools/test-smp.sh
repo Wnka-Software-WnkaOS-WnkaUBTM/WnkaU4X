@@ -46,8 +46,8 @@ if grep -a -q '0\.0\.4v' "$out4"; then
 else
     printf 'PASS  no stale 0.0.4v bootloader version\n'
 fi
-check "$root/installer/system.info" '^Version: 0\.02v$' \
-      'installer metadata reports version 0.02v'
+check "$root/initrd/etc/system.info" '^Version: 0\.02v$' \
+      'image metadata reports version 0.02v'
 check "$out4" 'WnkaBTIN v4: 4 cpus' 'WnkaUBTM published WnkaBTIN v4 with four CPUs'
 check "$out4" 'AP 1 online: lapic_id=' 'AP 1 entered the kernel'
 check "$out4" 'AP 2 online: lapic_id=' 'AP 2 entered the kernel'

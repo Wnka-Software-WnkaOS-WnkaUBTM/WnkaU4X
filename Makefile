@@ -10,9 +10,6 @@ DATA_IMAGE2 := build/data2.img
 
 INITRD_DIR   := initrd
 INITRD_TAR   := build/initrd.tar
-INITRD_ZIP   := build/initrd.zip
-# Image format for the boot module: tar (default) or zip (Stored, no compression).
-INITRD_FORMAT ?= tar
 # Physical layout is grouped by purpose; --transform below flattens docs and
 # scripts into the VFS root.  Programs live in initrd/bin (the shell PATH) and
 # are aliased to root paths such as /hello by the kernel, so the archive stores
@@ -206,16 +203,11 @@ image: kernel $(BOOT_EFI) user-programs linux-progs wblibc busybox as tcc \
 	./build/bootsplash_conv bootsplash.png build/bootsplash.bgra
 	mkdir -p $(INITRD_DIR)/cfg/sys
 	cp -f build/bootsplash.bgra $(INITRD_DIR)/cfg/sys/bootsplash.bgra
-ifeq ($(INITRD_FORMAT),zip)
-	python3 tools/build-initrd-zip.py $(INITRD_DIR) $(INITRD_ZIP) $(INITRD_FILES) cfg/sys/bootsp.cfg cfg/sys/bootsplash.bgra
-	mcopy -i $(IMAGE) $(INITRD_ZIP) ::/initrd.zip
-else
 	tar --format=ustar --sort=name --mtime='UTC 1970-01-01' \
 	    --owner=0 --group=0 --numeric-owner \
 	    --transform='s|^docs/||;s|^scripts/||' \
 	    -cf $(INITRD_TAR) -C $(INITRD_DIR) $(INITRD_FILES) cfg/sys/bootsp.cfg cfg/sys/bootsplash.bgra
 	mcopy -i $(IMAGE) $(INITRD_TAR) ::/initrd.tar
-endif
 	# winst.tar is the self-contained installation payload.  The kernel
 	# mounts it at /install_files, so the installer can stream these files to
 	# the target disk without first copying them into the 32 MiB heap.
@@ -223,35 +215,20 @@ endif
 	mkdir -p $(WINST_DIR)/payload
 	cp -f $(BOOT_EFI) $(WINST_DIR)/payload/BOOTX64.EFI
 	cp -f $(KERNEL_ELF) $(WINST_DIR)/payload/kernel.elf
-ifeq ($(INITRD_FORMAT),zip)
-	cp -f $(INITRD_ZIP) $(WINST_DIR)/payload/initrd.zip
-else
 	cp -f $(INITRD_TAR) $(WINST_DIR)/payload/initrd.tar
-endif
 	cp -f initrd/etc/system.info $(WINST_DIR)/payload/system.info
 	printf 'WKernelU4X installer payload\n' > $(WINST_DIR)/payload/README.txt
-ifeq ($(INITRD_FORMAT),zip)
-	printf 'time=1\nscreen=auto\ndebug=false\ninitrd=initrd.zip\nsmp=$(MEDIA_SMP)\n' \
-	    > $(WINST_DIR)/payload/boot.cfg
-	printf 'WKernelU4X installation payload\n\npayload/BOOTX64.EFI  UEFI bootloader\npayload/kernel.elf   kernel\npayload/initrd.zip   initial ram-disk\npayload/boot.cfg     installed-system boot configuration\npayload/system.info  release information\n' \
-	    > $(WINST_DIR)/MANIFEST.TXT
-else
 	printf 'time=1\nscreen=auto\ndebug=false\ninitrd=initrd.tar\nsmp=$(MEDIA_SMP)\n' \
 	    > $(WINST_DIR)/payload/boot.cfg
 	printf 'WKernelU4X installation payload\n\npayload/BOOTX64.EFI  UEFI bootloader\npayload/kernel.elf   kernel\npayload/initrd.tar   initial ram-disk\npayload/boot.cfg     installed-system boot configuration\npayload/system.info  release information\n' \
 	    > $(WINST_DIR)/MANIFEST.TXT
-endif
 	tar --format=ustar --sort=name --mtime='UTC 1970-01-01' \
 	    --owner=0 --group=0 --numeric-owner \
 	    -cf $(WINST_TAR) -C $(WINST_DIR) MANIFEST.TXT payload
 	mcopy -i $(IMAGE) $(WINST_TAR) ::/winst.tar
 	mcopy -i $(IMAGE) $(KMOD_ARTIFACT) ::/kmod_probe.wkmod
 	mcopy -i $(IMAGE) $(KMOD_BAD) ::/kmod_bad.wkmod
-ifeq ($(INITRD_FORMAT),zip)
-	printf 'time=1\nscreen=auto\ndebug=false\ninitrd=initrd.zip\ninitrd2=winst.tar\nmodule=kmod_probe.wkmod\nmodule=kmod_bad.wkmod\nsmp=$(MEDIA_SMP)\n' > build/boot.cfg
-else
 	printf 'time=1\nscreen=auto\ndebug=false\ninitrd=initrd.tar\ninitrd2=winst.tar\nmodule=kmod_probe.wkmod\nmodule=kmod_bad.wkmod\nsmp=$(MEDIA_SMP)\n' > build/boot.cfg
-endif
 	mcopy -i $(IMAGE) build/boot.cfg ::/boot.cfg
 	truncate -s 1024M $(DATA_IMAGE)
 	mkfs.vfat -F 32 $(DATA_IMAGE) >/dev/null 2>&1 || mformat -i $(DATA_IMAGE) -F -v DATA ::

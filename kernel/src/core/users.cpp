@@ -827,32 +827,56 @@ void format_prompt(const char* user, Level level, const char* shell_template,
     out[copy_len] = '\0';
 }
 
-static bool is_live_media() {
-    if (vfs::resolve("/install_files/payload") != nullptr) return true;
-    if (vfs::resolve("/install_files") != nullptr) return true;
-    return false;
-}
+bool login_prompt() {
+    if (!accounts_present()) return true;
 
-static bool has_letter_and_digit(const char* text) {
-    bool has_letter = false;
-    bool has_digit = false;
-    for (usize i = 0; text[i] != '\0'; ++i) {
-        const char c = text[i];
-        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) has_letter = true;
-        if (c >= '0' && c <= '9') has_digit = true;
+    // Config was loaded at boot (before auth) because /sys/users may not be
+    // readable by non-root sessions.  If it is missing, try once now.
+    if (!g_boot_config.loaded) load_boot_config();
+
+    log::printf("\nWnkaOS login\n");
+    for (;;) {
+        char password[PASSWORD_CAPACITY + 1];
+
+        if (g_boot_config.valid) {
+            log::printf("password: ");
+            read_line(password, sizeof(password), true);
+            if (login(g_boot_config.user, password)) {
+                log::printf("Welcome, %s (%s).\n", g_session.name,
+                            level_name(g_session.level));
+                return true;
+            }
+            log::printf("Login incorrect.\n");
+            sleep_ms(700);
+            continue;
+        }
+
+        char name[NAME_CAPACITY];
+        log::printf("login: ");
+        read_line(name, sizeof(name), false);
+        if (name[0] == '\0') continue;
+
+        log::printf("password: ");
+        read_line(password, sizeof(password), true);
+
+        if (login(name, password)) {
+            log::printf("Welcome, %s (%s).\n", g_session.name,
+                        level_name(g_session.level));
+            return true;
+        }
+        log::printf("Login incorrect.\n");
+        sleep_ms(700);
     }
-    return has_letter && has_digit;
 }
 
-static bool create_account_internal(const char* base, Level level, const char* name,
-                                    const char* password, char* error,
-                                    usize capacity, bool require_root) {
+bool create_account(const char* base, Level level, const char* name,
+                    const char* password, char* error, usize capacity) {
     const auto fail = [error, capacity](const char* message) {
         if (error != nullptr) copy_text(error, capacity, message);
         return false;
     };
 
-    if (require_root && !require(Level::Root)) return fail("permission denied");
+    if (!require(Level::Root)) return fail("permission denied");
     if (base == nullptr || base[0] != '/') return fail("invalid store path");
     if (!is_data_store(base)) {
         return fail("account store must be under /sys/users, /mnt or /data");
@@ -864,15 +888,8 @@ static bool create_account_internal(const char* base, Level level, const char* n
         if (password_length != 12) {
             return fail("wss password must be exactly 12 characters");
         }
-    } else if (level == Level::Root) {
-        if (password_length < 4 || !has_letter_and_digit(password)) {
-            return fail("root password must be at least 4 chars with letters and digits");
-        }
-    } else {
-        // user/lite-user may have no password.
-        if (password_length > 0 && password_length < 1) {
-            return fail("invalid password");
-        }
+    } else if (password_length < 8) {
+        return fail("password must be at least 8 characters");
     }
     if (password_length > PASSWORD_CAPACITY) return fail("password too long");
 
@@ -932,20 +949,32 @@ static bool create_account_internal(const char* base, Level level, const char* n
         !append(record, sizeof(record), length, "\nhash=") ||
         !append(record, sizeof(record), length, hash_hex) ||
         !append(record, sizeof(record), length, "\n")) {
-        return fail("record too large");
+        return fail("record too long");
     }
 
-    char group_path[PATH_CAPACITY];
+    char group_directory[PATH_CAPACITY];
+    char home_directory[PATH_CAPACITY];
+    char home_base[PATH_CAPACITY];
     char path[PATH_CAPACITY];
-    if (!join(base, level_group(level), group_path, sizeof(group_path)) ||
-        !join(group_path, name, path, sizeof(path)) ||
-        !append(path, sizeof(path), length = strlen(path), ".usr")) {
+    if (!join(base, level_group(level), group_directory, sizeof(group_directory)) ||
+        !join(base, HOME_DIRECTORY, home_base, sizeof(home_base)) ||
+        !join(home_base, name, home_directory, sizeof(home_directory)) ||
+        !join(group_directory, name, path, sizeof(path))) {
+        return fail("path too long");
+    }
+    // The record is "<name>.usr"; join() would insert a slash before the
+    // suffix, so append it directly.
+    usize path_length = strlen(path);
+    if (!append(path, sizeof(path), path_length, ".usr")) {
         return fail("path too long");
     }
 
-    if (!vfs::create_directory(base)) return fail("cannot create account store");
-    if (!vfs::create_directory(group_path)) return fail("cannot create group");
-    if (!vfs::write_file(path, record, strlen(record), false)) {
+    if (!vfs::create_directory(base) || !vfs::create_directory(group_directory) ||
+        !vfs::create_directory(home_base) ||
+        !vfs::create_directory(home_directory)) {
+        return fail("cannot create account directories");
+    }
+    if (!vfs::write_file(path, record, length, false)) {
         return fail("cannot write account record");
     }
     vfs::Node* node = vfs::resolve(path);
@@ -959,119 +988,6 @@ static bool create_account_internal(const char* base, Level level, const char* n
 
     if (error != nullptr) error[0] = '\0';
     return true;
-}
-
-static void setup_tui() {
-    // Minimal first-boot account setup when no accounts exist.
-    log::printf("\n=== WnkaOS User Setup ===\n");
-    log::printf("No user accounts found. Create at least one account.\n");
-    log::printf("Groups: root, user, lite-user, wss\n");
-    log::printf("Rules: root >=4 chars (letters+digits), user/lite-user may be empty,\n");
-    log::printf("       wss must be exactly 12 chars.\n");
-
-    for (;;) {
-        char name[NAME_CAPACITY];
-        char group[32];
-        char password[PASSWORD_CAPACITY + 1];
-        char confirm[PASSWORD_CAPACITY + 1];
-
-        log::printf("\nNew user name (empty to finish): ");
-        read_line(name, sizeof(name), false);
-        if (name[0] == '\0') {
-            if (accounts_present()) break;
-            log::printf("At least one account is required.\n");
-            continue;
-        }
-
-        log::printf("Group [root/user/lite-user/wss]: ");
-        read_line(group, sizeof(group), false);
-        if (group[0] == '\0') copy_text(group, sizeof(group), "user");
-        Level level = Level::User;
-        if (!level_from_name(group, level)) {
-            log::printf("Unknown group '%s'.\n", group);
-            continue;
-        }
-
-        log::printf("Password (empty allowed for user/lite-user): ");
-        read_line(password, sizeof(password), true);
-        log::printf("Confirm password: ");
-        read_line(confirm, sizeof(confirm), true);
-        if (strcmp(password, confirm) != 0) {
-            log::printf("Passwords do not match.\n");
-            continue;
-        }
-
-        char error[128];
-        error[0] = '\0';
-        refresh_store_base();
-        if (!create_account_internal(g_store_base, level, name, password, error,
-                                     sizeof(error), false)) {
-            log::printf("Cannot create account: %s\n",
-                        error[0] != '\0' ? error : "error");
-            continue;
-        }
-        log::printf("Account '%s' (%s) created.\n", name, level_name(level));
-
-        log::printf("Create another account? [y/N]: ");
-        char answer[8];
-        read_line(answer, sizeof(answer), false);
-        if (answer[0] != 'y' && answer[0] != 'Y') break;
-    }
-}
-
-bool login_prompt() {
-    // Live installation media boots without account passthrough.
-    if (is_live_media()) {
-        g_session.level = Level::Root;
-        g_session.authenticated = false;
-        copy_text(g_session.name, sizeof(g_session.name), "wnka");
-        log::printf("\nWnkaOS live session (wnka)\n");
-        return true;
-    }
-
-    while (!accounts_present()) {
-        setup_tui();
-        if (!accounts_present()) {
-            // No account store or no account created: do not fall through to
-            // an unauthenticated shell on an installed system.
-            log::printf("Login unavailable: no user accounts.\n");
-            sleep_ms(1000);
-        }
-    }
-
-    // Config is loaded for prompt defaults/shell, but login always asks for
-    // the user name first.
-    if (!g_boot_config.loaded) load_boot_config();
-
-    log::printf("\nWnkaOS login\n");
-    for (;;) {
-        char name[NAME_CAPACITY];
-        char password[PASSWORD_CAPACITY + 1];
-
-        log::printf("WnkaOS User: ");
-        read_line(name, sizeof(name), false);
-        if (name[0] == '\0') continue;
-
-        log::printf("Password: ");
-        read_line(password, sizeof(password), true);
-
-        if (login(name, password)) {
-            log::printf("Welcome, %s (%s).\n", g_session.name,
-                        level_name(g_session.level));
-            return true;
-        }
-        log::printf("Login incorrect.\n");
-        sleep_ms(700);
-    }
-}
-
-bool create_account(const char* base, Level level, const char* name,
-                    const char* password, char* error, usize capacity) {
-    // The live/unauthenticated session can only create accounts through the
-    // controlled first-boot setup path; normal callers still require root.
-    const bool require_root = g_session.authenticated;
-    return create_account_internal(base, level, name, password, error, capacity,
-                                   require_root);
 }
 
 bool can_access(Level level, const char* user, const char* path,
