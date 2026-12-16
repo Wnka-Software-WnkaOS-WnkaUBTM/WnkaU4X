@@ -1,5 +1,15 @@
 <!-- Wnka-Software | MIT License | Copyright (c) 2026 Wnka-Software -->
 # WnkaU4X
+  Версия Системы ![Version](https://img.shields.io/badge/0.02v-blue)
+  
+  
+  Язык ![C++](https://img.shields.io/badge/C++20-blue)
+  
+  
+  Версия Ядра ![Version](https://img.shields.io/badge/0.02v-red)
+
+
+  Лиценизия ![License](https://img.shields.io/badge/MIT-green)
 
 **WnkaU4X** — экспериментальная x86_64 ОС (хобби-проект) с собственным UEFI-загрузчиком и ядром.  
 Версия проекта: **0.02v** (pre-pre-alpha). Подробности об изменениях относительно `0.01v` — в [CHANGELOG.md](CHANGELOG.md).
