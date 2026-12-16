@@ -1808,7 +1808,6 @@ static void read_keyboard(void) {
     unsigned char buffer[32];
     ssize_t got = read(0, buffer, sizeof(buffer));
     for (ssize_t i = 0; i < got; ++i) {
-        fprintf(stderr, "XSERVER-KEY %02x\n", buffer[i]);
         unsigned char byte = buffer[i];
         if (g_escape_len == 0) {
             if (byte == 0x1b) {
