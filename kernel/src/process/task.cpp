@@ -50,6 +50,8 @@ void init_process_fields(task::Task& t) {
     t.shell_attached = false;
     t.shell_in_fd = -1;
     t.shell_out_fd = -1;
+    t.shell_pty = nullptr;
+    t.shell_program_running = false;
     t.cpu_affinity = -1;
     t.last_cpu = -1;
     t.last_run = 0;

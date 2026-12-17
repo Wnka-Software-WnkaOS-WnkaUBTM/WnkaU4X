@@ -31,7 +31,8 @@ void capture_append(const char* data, usize len) {
 void capture_char(char c) { capture_append(&c, 1); }
 
 bool shell_fd(int& fd) {
-    if (!syscall::g_shell_bridge_active) return false;
+    if (__atomic_load_n(&syscall::g_shell_bridge_count, __ATOMIC_ACQUIRE) == 0)
+        return false;
     task::Task* self = task::current();
     if (self == nullptr || !self->shell_attached || self->shell_out_fd < 0) {
         return false;

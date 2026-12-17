@@ -1,0 +1,47 @@
+#!/bin/sh
+# Wnka-Software | MIT License | Copyright (c) 2026 Wnka-Software
+# Compile every LSSFWO Linux program for the baseline x86-64 (v1) ISA.
+#
+# The host glibc in this environment is built for x86-64-v3, so a plain
+# `gcc -march=x86-64` still links VEX code and an ELF note that demands v3.
+# When a locally built baseline glibc is available, use its headers, startup
+# objects and libc.a instead.  Set WNKA_GLIBC_V1 to its install prefix; the
+# default is build/glibc-v1 next to the repository.
+set -eu
+
+root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+prefix=${WNKA_GLIBC_V1:-$root/build/glibc-v1}
+host_cc=${WNKA_HOST_CC:-gcc}
+
+# GCC internal headers (stddef.h, stdarg.h, ...) must survive -nostdinc.
+gcc_include=$("$host_cc" -print-file-name=include)
+sysroot=$("$host_cc" -print-sysroot 2>/dev/null || printf '/')
+multiarch=$("$host_cc" -print-multiarch 2>/dev/null || true)
+
+# Kernel UAPI headers (asm/, linux/) still come from the host sysroot.  Our
+# baseline glibc headers stay first so host glibc headers cannot leak in.
+include_args="-isystem $prefix/include"
+if [ -n "$multiarch" ] && [ -d "$sysroot/usr/include/$multiarch" ]; then
+    include_args="$include_args -isystem $sysroot/usr/include/$multiarch"
+fi
+if [ -d "$sysroot/usr/include" ]; then
+    include_args="$include_args -isystem $sysroot/usr/include"
+fi
+
+if [ -f "$prefix/lib/libc.a" ] && [ -f "$prefix/lib/crt1.o" ]; then
+    # Do not add -Wl,-z,x86-64-baseline: binutils 2.47 aborts while merging
+    # that note with the multi-version libgcc objects.  Baseline glibc objects
+    # already give the final ELF a baseline-only "x86 ISA needed" note.
+    # shellcheck disable=SC2086
+    exec "$host_cc" \
+        -march=x86-64 -mtune=generic \
+        -nostdinc -isystem "$gcc_include" $include_args \
+        -B"$prefix/lib" -B"$prefix/lib/gcc-v1" -L"$prefix/lib" \
+        -Wl,-rpath-link,"$prefix/lib" \
+        "$@"
+fi
+
+# Never silently link the v3 host libc: that would defeat the whole purpose.
+printf '%s: baseline glibc not found in %s\n' "$0" "$prefix" >&2
+printf '%s: run "make glibc-v1" or set WNKA_GLIBC_V1\n' "$0" >&2
+exit 1

@@ -28,7 +28,7 @@
 #define MAX_WINDOWS 64
 #define MAX_GCS 64
 #define MAX_PIXMAPS 16
-#define MAX_CLIENTS 4
+#define MAX_CLIENTS 32
 #define MAX_KEY_GRABS 8
 #define MAX_BUTTON_GRABS 8
 #define IO_CAPACITY 65536
@@ -190,6 +190,36 @@ static void mark_dirty_rect(int x, int y, int width, int height) {
 
 static void mark_all_dirty(void) {
     mark_dirty_rect(0, 0, g_fb_width, g_fb_height);
+}
+
+/* SSE2 scanline copy. Baseline on x86-64 (v1) and much faster on weak CPUs. */
+static inline void fast_copy32(uint32_t *dst, const uint32_t *src, size_t n) {
+    size_t i = 0;
+    while (i + 16 <= n) {
+        __asm__ volatile(
+            "movdqu   (%1), %%xmm0\n\t"
+            "movdqu 16(%1), %%xmm1\n\t"
+            "movdqu 32(%1), %%xmm2\n\t"
+            "movdqu 48(%1), %%xmm3\n\t"
+            "movdqu %%xmm0,   (%0)\n\t"
+            "movdqu %%xmm1, 16(%0)\n\t"
+            "movdqu %%xmm2, 32(%0)\n\t"
+            "movdqu %%xmm3, 48(%0)\n\t"
+            :
+            : "r"(dst + i), "r"(src + i)
+            : "memory", "xmm0", "xmm1", "xmm2", "xmm3");
+        i += 16;
+    }
+    while (i + 4 <= n) {
+        __asm__ volatile(
+            "movdqu (%1), %%xmm0\n\t"
+            "movdqu %%xmm0, (%0)\n\t"
+            :
+            : "r"(dst + i), "r"(src + i)
+            : "memory", "xmm0");
+        i += 4;
+    }
+    while (i < n) { dst[i] = src[i]; ++i; }
 }
 
 static void clip_set(int x0, int y0, int x1, int y1) {
@@ -976,8 +1006,7 @@ static void composite(void) {
             const uint32_t *source = window->pixels +
                 (size_t)(row - base_y) * (size_t)window->width;
             uint32_t *line = target + (size_t)row * (size_t)g_fb_stride;
-            memcpy(line + x0, source + (x0 - base_x),
-                   (size_t)(x1 - x0) * sizeof(uint32_t));
+            fast_copy32(line + x0, source + (x0 - base_x), (size_t)(x1 - x0));
         }
     }
 
@@ -989,7 +1018,7 @@ static void composite(void) {
             uint32_t *dst = g_fb + (size_t)row * (size_t)g_fb_stride + rx0;
             const uint32_t *src =
                 g_back + (size_t)row * (size_t)g_fb_stride + rx0;
-            memcpy(dst, src, (size_t)(rx1 - rx0) * sizeof(uint32_t));
+            fast_copy32(dst, src, (size_t)(rx1 - rx0));
         }
     }
     (void)g_fb_format;
@@ -1835,6 +1864,14 @@ static void read_keyboard(void) {
         if (g_escape_len >= sizeof(g_escape)) {
             for (size_t n = 0; n < g_escape_len; ++n) emit_key(g_escape[n]);
             g_escape_len = 0;
+            /* Do not lose the byte that filled the buffer: treat it as a
+             * fresh key (or a fresh escape introducer). */
+            if (byte == 0x1b) {
+                g_escape[0] = byte;
+                g_escape_len = 1;
+            } else {
+                emit_key(byte);
+            }
             continue;
         }
         g_escape[g_escape_len++] = byte;
@@ -2037,8 +2074,7 @@ static void run_requests(Client *client) {
         memmove(client->in, client->in + length, client->in_len - length);
         client->in_len -= length;
     }
-    composite();
-    if (client->used) flush_client(client);
+    /* Defer composite to the main loop to coalesce drag/motion updates. */
 }
 
 /* --- setup and main loop ------------------------------------------------- */
@@ -2166,8 +2202,10 @@ static void restore_console(void) {
 int main(void) {
     WnkFbInfo info;
     memset(&info, 0, sizeof(info));
-    if (syscall(SYS_FB_INFO, &info) != 0) {
-        fprintf(stderr, "XSERVER-FAIL fb_info errno=%d\n", errno);
+    const long fb_result = syscall(SYS_FB_INFO, &info);
+    if (fb_result != 0) {
+        fprintf(stderr, "XSERVER-FAIL fb_info result=%ld errno=%d\n",
+                fb_result, errno);
         return 1;
     }
     uintptr_t address = 0;
@@ -2200,7 +2238,27 @@ int main(void) {
     socklen_t address_length =
         wnk_x11_address(&address_un, WNK_X11_SOCKET_NAME);
     if (bind(listener, (struct sockaddr *)&address_un, address_length) != 0) {
-        fprintf(stderr, "XSERVER-FAIL bind errno=%d\n", errno);
+        const int bind_errno = errno;
+        /* Several clients can spawn a server at once.  If somebody else
+         * already owns the socket and is accepting connections, this process
+         * is redundant: exit quietly instead of logging a failure and leaving
+         * another client waiting for a server that never appears. */
+        if (bind_errno == EADDRINUSE) {
+            int probe = socket(AF_UNIX, SOCK_STREAM, 0);
+            if (probe >= 0) {
+                struct sockaddr_un probe_address;
+                socklen_t probe_length =
+                    wnk_x11_address(&probe_address, WNK_X11_SOCKET_NAME);
+                if (connect(probe, (struct sockaddr *)&probe_address,
+                            probe_length) == 0) {
+                    close(probe);
+                    close(listener);
+                    return 0;
+                }
+                close(probe);
+            }
+        }
+        fprintf(stderr, "XSERVER-FAIL bind errno=%d\n", bind_errno);
         close(listener);
         return 1;
     }
@@ -2222,7 +2280,9 @@ int main(void) {
         fd_index[count] = -1;
         ++count;
 
-        if (g_client_count > 0) {
+        /* Always poll stdin for keyboard so input is initialized/delivered
+         * even before the first client maps (fixes missed early keypresses). */
+        {
             fds[count].fd = 0;
             fds[count].events = POLLIN;
             fds[count].revents = 0;
@@ -2241,7 +2301,6 @@ int main(void) {
         int ready = poll(fds, (nfds_t)count, 16);
         if (ready < 0) continue;
         handle_mouse();
-        flush_all_clients();
 
         int keyboard_read = 0;
         int accepted = 0;
@@ -2281,8 +2340,11 @@ int main(void) {
         if (!keyboard_read && g_escape_len == 1) {
             emit_key(0x1b);
             g_escape_len = 0;
-            flush_all_clients();
         }
+
+        /* Compose once per loop iteration after input/requests were handled. */
+        composite();
+        flush_all_clients();
 
         /* Poll reports the listener readable while connections are pending.
          * Accept exactly one per iteration: the listener is blocking, so an
@@ -2292,56 +2354,59 @@ int main(void) {
             for (int i = 0; i < MAX_CLIENTS; ++i) {
                 if (!g_clients[i].used) { slot = i; break; }
             }
-            if (slot >= 0) {
-                int fd = accept(listener, NULL, NULL);
-                if (fd >= 0) {
-                    if (!read_setup_request(fd)) {
+            int fd = accept(listener, NULL, NULL);
+            if (fd >= 0) {
+                if (slot < 0) {
+                    /* Capacity reached: reject this connection promptly so
+                     * the client fails cleanly instead of waiting forever or
+                     * spawning another server on an occupied socket. */
+                    close(fd);
+                } else if (!read_setup_request(fd)) {
+                    close(fd);
+                } else {
+                    Client *client = &g_clients[slot];
+                    memset(client, 0, sizeof(*client));
+                    client->fd = fd;
+                    client->used = 1;
+                    client->base = WNK_X11_RESOURCE_BASE |
+                                   ((uint32_t)(slot + 1) << 25);
+                    client->mask = WNK_X11_RESOURCE_MASK;
+                    client->focus = WNK_X11_ROOT_ID;
+                    if (!send_setup(client)) {
                         close(fd);
-                    } else {
-                        Client *client = &g_clients[slot];
                         memset(client, 0, sizeof(*client));
-                        client->fd = fd;
-                        client->used = 1;
-                        client->base = WNK_X11_RESOURCE_BASE |
-                                       ((uint32_t)(slot + 1) << 25);
-                        client->mask = WNK_X11_RESOURCE_MASK;
-                        client->focus = WNK_X11_ROOT_ID;
-                        if (!send_setup(client)) {
-                            close(fd);
-                            memset(client, 0, sizeof(*client));
-                            client->fd = -1;
-                        } else {
-                            ++g_client_count;
-                            g_had_client = 1;
-                            if (g_client_count == 1) {
-                                if (!g_graphics_active) {
-                                    if (ioctl(0, WNK_KDSETMODE,
-                                              WNK_KD_GRAPHICS) == 0) {
-                                        g_graphics_active = 1;
-                                    }
+                        client->fd = -1;
+                    } else {
+                        ++g_client_count;
+                        g_had_client = 1;
+                        if (g_client_count == 1) {
+                            if (!g_graphics_active) {
+                                if (ioctl(0, WNK_KDSETMODE,
+                                          WNK_KD_GRAPHICS) == 0) {
+                                    g_graphics_active = 1;
                                 }
-                                if (!g_tty_raw &&
-                                    tcgetattr(0, &g_saved_termios) == 0) {
-                                    struct termios raw = g_saved_termios;
-                                    raw.c_lflag &=
-                                        ~(tcflag_t)(ICANON | ECHO | ISIG);
-                                    raw.c_iflag &= ~(tcflag_t)(ICRNL | IXON);
-                                    raw.c_cc[VMIN] = 1;
-                                    raw.c_cc[VTIME] = 0;
-                                    if (tcsetattr(0, TCSANOW, &raw) == 0) {
-                                        g_tty_raw = 1;
-                                    }
-                                }
-                                /* First client of a session: paint the whole
-                                 * desktop once, then switch to dirty rects. */
-                                mark_all_dirty();
                             }
-                            composite();
+                            if (!g_tty_raw &&
+                                tcgetattr(0, &g_saved_termios) == 0) {
+                                struct termios raw = g_saved_termios;
+                                raw.c_lflag &=
+                                    ~(tcflag_t)(ICANON | ECHO | ISIG);
+                                raw.c_iflag &= ~(tcflag_t)(ICRNL | IXON);
+                                raw.c_cc[VMIN] = 1;
+                                raw.c_cc[VTIME] = 0;
+                                if (tcsetattr(0, TCSANOW, &raw) == 0) {
+                                    g_tty_raw = 1;
+                                }
+                            }
+                            /* First client of a session: paint the whole
+                             * desktop once, then switch to dirty rects. */
+                            mark_all_dirty();
                         }
+                        composite();
                     }
                 }
+                }
             }
-        }
 
         /* Publish pending cursor/window damage once per poll iteration.  When
          * requests already composited (XSync needs that before its reply),

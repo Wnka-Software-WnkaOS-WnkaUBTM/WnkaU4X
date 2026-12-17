@@ -300,8 +300,9 @@ static int connect_server(void) {
     return fd;
 }
 
-static void spawn_server(void) {
+static pid_t spawn_server(void) {
     pid_t child = fork();
+    if (child < 0) return -1;
     if (child == 0) {
         execl("/bin/xserver", "xserver", (char *)NULL);
         execl("/xserver", "xserver", (char *)NULL);
@@ -309,7 +310,8 @@ static void spawn_server(void) {
         execl("/programs/xserver", "xserver", (char *)NULL);
         _exit(127);
     }
-    if (child > 0) g_server_pid = child;
+    g_server_pid = child;
+    return child;
 }
 
 static uint32_t alloc_id(Display *display) {
@@ -330,23 +332,36 @@ Display *XOpenDisplay(const char *display_name) {
     /* Spawn the server before mapping the framebuffer: fork copies the whole
      * address space, and the server maps the framebuffer itself anyway. */
     int fd = connect_server();
+    int connect_errno = errno;
+    /* Another client may have just spawned the server.  Give it a short
+     * window to start listening before adding another /xserver process. */
+    for (int attempt = 0; attempt < 20 && fd < 0; ++attempt) {
+        usleep(5000);
+        fd = connect_server();
+        if (fd < 0 && errno != 0) connect_errno = errno;
+    }
     if (fd < 0) {
-        spawn_server();
+        if (spawn_server() < 0) {
+            printf("X11-FAIL spawn-server errno=%d\n", connect_errno);
+            return NULL;
+        }
         for (int attempt = 0; attempt < 600 && fd < 0; ++attempt) {
             usleep(5000);
             fd = connect_server();
+            if (fd < 0 && errno != 0) connect_errno = errno;
         }
     }
     if (fd < 0) {
         printf("X11-FAIL connect errno=%d (xserver path /bin, /, "
-               "/mnt/data/bin, /programs)\n", errno);
+               "/mnt/data/bin, /programs)\n", connect_errno);
         return NULL;
     }
 
     WnkFbInfo info;
     memset(&info, 0, sizeof(info));
-    if (syscall(SYS_FB_INFO, &info) != 0) {
-        printf("X11-FAIL fb_info errno=%d\n", errno);
+    long fb_result = syscall(SYS_FB_INFO, &info);
+    if (fb_result != 0) {
+        printf("X11-FAIL fb_info result=%ld errno=%d\n", fb_result, errno);
         close(fd);
         return NULL;
     }

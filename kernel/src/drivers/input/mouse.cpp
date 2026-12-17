@@ -181,6 +181,7 @@ void inject(u8 flags, i8 dx, i8 dy) {
     g_dy += dy;
     g_buttons = static_cast<u8>(flags & 0x07);
     g_packets = g_packets + 1;
+    g_present = true;
 }
 
 State read() {

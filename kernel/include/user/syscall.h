@@ -104,9 +104,11 @@ constexpr int SYS_LDSSFWO_IOCTL = 1103;
 // command loop owns the task until `exit` is typed.
 constexpr int SYS_WNKA_SHELL  = 1104;
 
-// Set only while a task is inside the WnShellUX PTY bridge.  Early boot logs
-// must not touch per-CPU/task state through the redirect helpers.
-extern volatile bool g_shell_bridge_active;
+// Number of tasks currently inside the WnShellUX PTY bridge.  Early boot logs
+// must not touch per-CPU/task state through the redirect helpers, so the guard
+// is a count rather than a single shared "active" boolean: several terminal
+// windows can run WnShellUX at the same time.
+extern volatile unsigned g_shell_bridge_count;
 
 // Kernel-internal descriptor access for the shell PTY bridge.  Unlike the
 // user-facing read/write these take kernel buffers and accept device nodes.

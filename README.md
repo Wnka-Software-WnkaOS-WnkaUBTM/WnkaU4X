@@ -1,18 +1,18 @@
 <!-- Wnka-Software | MIT License | Copyright (c) 2026 Wnka-Software -->
 # WnkaU4X
-  Версия Системы ![Version](https://img.shields.io/badge/0.02v-blue)
+  Версия Системы ![Version](https://img.shields.io/badge/0.02.3v-blue)
   
   
   Язык ![C++](https://img.shields.io/badge/C++20-blue)
   
   
-  Версия Ядра ![Version](https://img.shields.io/badge/0.02v-red)
+  Версия Ядра ![Version](https://img.shields.io/badge/0.02.3v-red)
 
 
   Лиценизия ![License](https://img.shields.io/badge/MIT-green)
 
 **WnkaU4X** — экспериментальная x86_64 ОС (хобби-проект) с собственным UEFI-загрузчиком и ядром.  
-Версия проекта: **0.02v** (pre-pre-alpha). Подробности об изменениях относительно `0.01v` — в [CHANGELOG.md](CHANGELOG.md).
+Версия проекта: **0.02.3v** (pre-pre-alpha). Подробности об изменениях относительно `0.01v` — в [CHANGELOG.md](CHANGELOG.md).
 
 > Репозиторий содержит код загрузчика, ядра, initrd, пользовательских утилит, инсталлятора и инструменты сборки/тестов.
 
@@ -95,8 +95,9 @@ wm-test       # тест протокола/менеджера окон
 
 ```bash
 make            # собрать образ (по умолчанию image)
+make glibc-v1   # один раз собрать приватный glibc под x86-64 v1
 make image      # собрать bootloader + kernel + initrd + esp.img
-make run        # запустить в QEMU
+make run        # запустить в QEMU (baseline CPU, без AVX)
 ```
 
 Регрессии:
@@ -118,7 +119,7 @@ sh tools/test-smp.sh      # проверка SMP-режима
 - `third_party/` — внешние компоненты
 - `tools/` — скрипты тестирования и утилиты
 - `docs/` — документация, включая `docs/X11.md`
-- `CHANGELOG.md` — история версий и заметки к `0.02v`
+- `CHANGELOG.md` — история версий и заметки к `0.02.3v`
 - `bootsplash.png`, `stb_image.h` — исходники для bootsplash
 
 ## Конфигурация bootsplash
@@ -132,4 +133,4 @@ logs=0          # 1 - писать boot-лог в /log/sys/log.log, 0 - выкл
 
 ## Статус
 
-Актуальная версия — **0.02v**: стабилизированы запуск `/xserver`, `fork → execve`, планировщик, ввод USB-клавиатуры и работа терминала TinyWM с WnShellUX 0.01. Проект активно разрабатывается. Если запускаете на реальном железе — делайте бэкапы данных и используйте тестовый диск/флешку.
+Актуальная версия — **0.02.3v**: стабилизированы запуск `/xserver`, `fork → execve`, планировщик, ввод USB-клавиатуры и работа терминала TinyWM с WnShellUX 0.01. `Ctrl+C` в PTY-терминале останавливает только активную программу (например `vi`), не закрывая TinyWM, `xserver` и `wnka-term`; Linux-программы собраны для базового `x86-64 v1`. Проект активно разрабатывается. Если запускаете на реальном железе — делайте бэкапы данных и используйте тестовый диск/флешку.

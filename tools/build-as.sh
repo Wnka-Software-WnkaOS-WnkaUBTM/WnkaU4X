@@ -5,6 +5,7 @@
 set -eu
 
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+cc="$root/tools/gcc-x86-64-v1"
 version=2.47
 tarball="$root/third_party/binutils-$version.tar.xz"
 expected=154ab23b60070e8f27013c22977f1129425d67d1e8acd6e13010e617811e4cff
@@ -27,7 +28,7 @@ cd "$build"
 # guest has no dynamic linker, so an interpreter PT_LOAD would be fatal.
 cat >gcc-static <<EOF
 #!/bin/sh
-exec gcc -static -no-pie "\$@"
+exec "$cc" -static -no-pie "\$@"
 EOF
 chmod +x gcc-static
 

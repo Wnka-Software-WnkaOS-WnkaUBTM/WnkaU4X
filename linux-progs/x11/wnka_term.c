@@ -65,6 +65,10 @@ static uint8_t g_bg = 0;
 static int g_top;
 static int g_bottom = ROWS - 1;
 static int g_dirty = 1;
+static unsigned char g_row_dirty[ROWS];
+static int g_full_redraw = 1;
+static int g_prev_cursor_row = -1;
+static int g_prev_cursor_col = -1;
 
 static uint32_t g_utf8;
 static int g_utf8_left;
@@ -82,17 +86,60 @@ static void clear_cell(int row, int col) {
     g_grid[row][col].bg = g_bg;
 }
 
+static void mark_row_dirty(int row) {
+    if (row >= 0 && row < ROWS) g_row_dirty[row] = 1;
+    g_dirty = 1;
+}
+
+static void mark_all_dirty(void) {
+    for (int row = 0; row < ROWS; ++row) g_row_dirty[row] = 1;
+    g_full_redraw = 1;
+    g_dirty = 1;
+}
+
 static void clear_row(int row, int from, int to) {
     if (from < 0) from = 0;
     if (to > COLS) to = COLS;
     for (int col = from; col < to; ++col) clear_cell(row, col);
+    mark_row_dirty(row);
+}
+
+static inline void copy_cells(Cell *dst, const Cell *src) {
+    /* 80 cells * 2 bytes = 160 bytes. SSE2 is baseline on x86-64. */
+    const char *s = (const char *)src;
+    char *d = (char *)dst;
+    __asm__ volatile(
+        "movdqu   0(%1), %%xmm0\n\t"
+        "movdqu  16(%1), %%xmm1\n\t"
+        "movdqu  32(%1), %%xmm2\n\t"
+        "movdqu  48(%1), %%xmm3\n\t"
+        "movdqu  64(%1), %%xmm4\n\t"
+        "movdqu  80(%1), %%xmm5\n\t"
+        "movdqu  96(%1), %%xmm6\n\t"
+        "movdqu 112(%1), %%xmm7\n\t"
+        "movdqu %%xmm0,   0(%0)\n\t"
+        "movdqu %%xmm1,  16(%0)\n\t"
+        "movdqu %%xmm2,  32(%0)\n\t"
+        "movdqu %%xmm3,  48(%0)\n\t"
+        "movdqu %%xmm4,  64(%0)\n\t"
+        "movdqu %%xmm5,  80(%0)\n\t"
+        "movdqu %%xmm6,  96(%0)\n\t"
+        "movdqu %%xmm7, 112(%0)\n\t"
+        "movdqu 128(%1), %%xmm0\n\t"
+        "movdqu 144(%1), %%xmm1\n\t"
+        "movdqu %%xmm0, 128(%0)\n\t"
+        "movdqu %%xmm1, 144(%0)\n\t"
+        :
+        : "r"(d), "r"(s)
+        : "memory", "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7");
 }
 
 static void scroll_up(int top, int bottom, int count) {
     if (count <= 0) return;
     if (count > bottom - top + 1) count = bottom - top + 1;
     for (int row = top; row <= bottom - count; ++row) {
-        memcpy(g_grid[row], g_grid[row + count], sizeof(g_grid[row]));
+        copy_cells(g_grid[row], g_grid[row + count]);
+        mark_row_dirty(row);
     }
     for (int row = bottom - count + 1; row <= bottom; ++row) {
         clear_row(row, 0, COLS);
@@ -104,7 +151,8 @@ static void scroll_down(int top, int bottom, int count) {
     if (count <= 0) return;
     if (count > bottom - top + 1) count = bottom - top + 1;
     for (int row = bottom; row >= top + count; --row) {
-        memcpy(g_grid[row], g_grid[row - count], sizeof(g_grid[row]));
+        copy_cells(g_grid[row], g_grid[row - count]);
+        mark_row_dirty(row);
     }
     for (int row = top; row < top + count; ++row) {
         clear_row(row, 0, COLS);
@@ -138,6 +186,7 @@ static void put_char(uint32_t cp) {
     g_grid[g_row][g_col].ch = (uint8_t)cp866_for(cp);
     g_grid[g_row][g_col].fg = g_fg;
     g_grid[g_row][g_col].bg = g_bg;
+    mark_row_dirty(g_row);
     ++g_col;
     g_dirty = 1;
 }
@@ -434,34 +483,46 @@ static void feed(unsigned char byte) {
     }
 }
 
-static void render(Display *dpy, Window window, GC gc) {
-    for (int row = 0; row < ROWS; ++row) {
-        int col = 0;
-        while (col < COLS) {
-            uint8_t bg = g_grid[row][col].bg;
-            int start = col;
-            while (col < COLS && g_grid[row][col].bg == bg) ++col;
-            (void)XSetForeground(dpy, gc, g_palette[bg]);
-            (void)XFillRectangle(dpy, window, gc, start * CELL_W,
-                                 row * CELL_H, (unsigned)(col - start) * CELL_W,
-                                 CELL_H);
-        }
+static void render_row(Display *dpy, Window window, GC gc, int row) {
+    int col = 0;
+    while (col < COLS) {
+        uint8_t bg = g_grid[row][col].bg;
+        int start = col;
+        while (col < COLS && g_grid[row][col].bg == bg) ++col;
+        (void)XSetForeground(dpy, gc, g_palette[bg]);
+        (void)XFillRectangle(dpy, window, gc, start * CELL_W,
+                             row * CELL_H, (unsigned)(col - start) * CELL_W,
+                             CELL_H);
     }
-    for (int row = 0; row < ROWS; ++row) {
-        int col = 0;
-        while (col < COLS) {
-            uint8_t fg = g_grid[row][col].fg;
-            int start = col;
-            char text[COLS];
-            int length = 0;
-            while (col < COLS && g_grid[row][col].fg == fg) {
-                text[length++] = (char)g_grid[row][col].ch;
-                ++col;
-            }
-            (void)XSetForeground(dpy, gc, g_palette[fg]);
-            (void)XWnkDrawText8(dpy, window, gc, start * CELL_W, row * CELL_H,
-                                text, length);
+    col = 0;
+    while (col < COLS) {
+        uint8_t fg = g_grid[row][col].fg;
+        int start = col;
+        char text[COLS];
+        int length = 0;
+        while (col < COLS && g_grid[row][col].fg == fg) {
+            text[length++] = (char)g_grid[row][col].ch;
+            ++col;
         }
+        (void)XSetForeground(dpy, gc, g_palette[fg]);
+        (void)XWnkDrawText8(dpy, window, gc, start * CELL_W, row * CELL_H,
+                            text, length);
+    }
+}
+
+static void render(Display *dpy, Window window, GC gc) {
+    /* Redraw previous cursor row (cursor moved) and any dirty rows. */
+    if (g_prev_cursor_row >= 0 && g_prev_cursor_row < ROWS)
+        mark_row_dirty(g_prev_cursor_row);
+    if (g_row >= 0 && g_row < ROWS)
+        mark_row_dirty(g_row);
+
+    int painted = 0;
+    for (int row = 0; row < ROWS; ++row) {
+        if (!g_full_redraw && !g_row_dirty[row]) continue;
+        render_row(dpy, window, gc, row);
+        g_row_dirty[row] = 0;
+        painted = 1;
     }
     /* Block cursor, drawn in the foreground colour. */
     if (g_row >= 0 && g_row < ROWS && g_col >= 0 && g_col < COLS) {
@@ -475,8 +536,12 @@ static void render(Display *dpy, Window window, GC gc) {
             (void)XWnkDrawText8(dpy, window, gc, g_col * CELL_W,
                                 g_row * CELL_H, &text, 1);
         }
+        painted = 1;
     }
-    (void)XFlush(dpy);
+    if (painted) (void)XFlush(dpy);
+    g_prev_cursor_row = g_row;
+    g_prev_cursor_col = g_col;
+    g_full_redraw = 0;
     g_dirty = 0;
 }
 
@@ -599,7 +664,8 @@ int main(void) {
         pid_t reaped = waitpid(child, &status, WNOHANG);
         if (reaped == child) {
             child_exited = 1;
-            running = 0;
+            /* Keep draining the master below: the child may have left output
+             * in the PTY that has not been rendered yet. */
         }
 
         if ((fds[0].revents & POLLIN) != 0) {
@@ -607,7 +673,7 @@ int main(void) {
                 XEvent event;
                 XNextEvent(dpy, &event);
                 if (event.type == Expose) {
-                    g_dirty = 1;
+                    mark_all_dirty();
                 } else if (event.type == KeyPress) {
                     char buffer[8];
                     KeySym symbol = 0;
@@ -641,8 +707,10 @@ int main(void) {
                 if (got == 0) {
                     child_exited = 1;
                     running = 0;
-                } else if (errno != EAGAIN && errno != EWOULDBLOCK &&
-                           errno != EINTR) {
+                } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                    /* Master drained; a reaped child's output is complete. */
+                    if (child_exited) running = 0;
+                } else if (errno != EINTR) {
                     child_exited = 1;
                     running = 0;
                 }

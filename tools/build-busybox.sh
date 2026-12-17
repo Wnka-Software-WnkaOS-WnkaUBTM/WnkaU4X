@@ -5,6 +5,7 @@
 set -eu
 
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+cc="$root/tools/gcc-x86-64-v1"
 version=1.36.1
 tarball="$root/third_party/busybox-$version.tar.bz2"
 expected=b8cc24c9574d809e7279c3be349795c5d5ceb6fdf19ca709f80cde50e47de314
@@ -98,7 +99,10 @@ for key, value in enable.items():
 path.write_text(text)
 PY
 make oldconfig >/dev/null 2>&1
-make -j"$(nproc)" >/dev/null 2>&1
+# The target binary must stay at baseline x86-64 (v1); host-side kconfig
+# helpers may use the host compiler and are not shipped to the guest.
+make CC="$cc" CFLAGS='-O2 -march=x86-64 -mtune=generic' \
+     -j"$(nproc)" >/dev/null 2>&1
 
 cp -f busybox "$root/initrd/programs/busybox"
 file "$root/initrd/programs/busybox"

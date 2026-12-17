@@ -827,8 +827,168 @@ void format_prompt(const char* user, Level level, const char* shell_template,
     out[copy_len] = '\0';
 }
 
+// On live media OOBE also inspects the target disk.  The installer writes an
+// INSTALLED marker on p1 (ESP) and account records on p2 (DATA); if p2 has a
+// usable store, let the user adopt it instead of creating a new account.
+static bool oobe_try_installed_store(bool live_media) {
+    if (!live_media || block::count() == 0) return false;
+    vfs::create_directory("/mnt");
+    vfs::create_directory("/mnt/oobe-check");
+
+    for (usize disk = 0; disk < block::count(); ++disk) {
+        fat32::PartitionInfo parts[8];
+        u32 count = 0;
+        if (!fat32::list_partitions(disk, parts, 8, &count)) continue;
+
+        bool esp_found = false;
+        if (count >= 1 && fat32::mount_partition_at(disk, 1, "/mnt/oobe-check")) {
+            vfs::Node* marker = vfs::resolve("/mnt/oobe-check/installed");
+            esp_found = marker != nullptr && marker->type == vfs::NodeType::File;
+            fat32::unmount_at("/mnt/oobe-check");
+        }
+
+        bool data_found = false;
+        if (count >= 2 && parts[1].basic_data &&
+            fat32::mount_partition_at(disk, 2, "/mnt/oobe-check")) {
+            char path[PATH_CAPACITY];
+            const bool marker = join("/mnt/oobe-check", STORE_MARKER, path,
+                                     sizeof(path)) && vfs::resolve(path) != nullptr;
+            const bool nested = join("/mnt/oobe-check/sys/users", STORE_MARKER,
+                                     path, sizeof(path)) && vfs::resolve(path) != nullptr;
+            const usize accounts = count_accounts("/mnt/oobe-check") +
+                                   count_accounts("/mnt/oobe-check/sys/users");
+            data_found = marker || nested || accounts != 0;
+            if (!data_found) fat32::unmount_at("/mnt/oobe-check");
+        }
+
+        if (!esp_found && !data_found) continue;
+        log::printf("[oobe] disk %llu: %s%s%s\n",
+                    static_cast<unsigned long long>(disk),
+                    esp_found ? "WnkaOS ESP on p1" : "",
+                    esp_found && data_found ? ", " : "",
+                    data_found ? "accounts on p2" : "");
+        if (!data_found) continue;
+
+        log::printf("Use accounts from disk %llu partition 2? (y/n): ",
+                    static_cast<unsigned long long>(disk));
+        char yn[16];
+        read_line(yn, sizeof(yn), false);
+        if (!(yn[0] == 'y' || yn[0] == 'Y')) {
+            fat32::unmount_at("/mnt/oobe-check");
+            continue;
+        }
+        if (!fat32::mount_partition_at(disk, 2, STORE_PATH)) {
+            log::printf("[oobe] failed to mount account store from p2\n");
+            continue;
+        }
+        refresh_store_base();
+        load_boot_config();
+        log::printf("[oobe] using account store from disk %llu p2\n",
+                    static_cast<unsigned long long>(disk));
+        // accounts_present() is true now, so this runs the normal login loop.
+        return login_prompt();
+    }
+    return false;
+}
+
+static bool oobe_first_boot_setup() {
+    // First boot / no accounts: run minimal OOBE so user can create an account.
+    // On live install media this is optional (installer can still be used).
+    const bool live_media = vfs::resolve("/install_files/payload") != nullptr ||
+                            vfs::resolve("/install_files") != nullptr;
+    log::printf("\n=== WnkaOS OOBE (first setup) ===\n");
+    if (oobe_try_installed_store(live_media)) return true;
+    if (live_media) {
+        log::printf("Live media detected. No user accounts found.\n");
+        log::printf("You can create a temporary account or skip and run installer.\n");
+    } else {
+        log::printf("No user accounts found. Create the first account.\n");
+    }
+    log::printf("Create account now? (y/n): ");
+    char yn[16]; read_line(yn, sizeof(yn), false);
+    if (!(yn[0]=='y' || yn[0]=='Y')) {
+        if (!live_media) {
+            log::printf("OOBE skipped. Continuing without login (not recommended).\n");
+        }
+        return true;
+    }
+
+    char name[NAME_CAPACITY];
+    log::printf("User name: ");
+    read_line(name, sizeof(name), false);
+    if (!valid_name(name)) {
+        log::printf("OOBE: invalid user name.\n");
+        return true;
+    }
+    char level_text[16];
+    log::printf("Level (root/user/lite-user) [root]: ");
+    read_line(level_text, sizeof(level_text), false);
+    Level level = Level::Root;
+    if (level_text[0] != '\0' && !level_from_name(level_text, level)) {
+        log::printf("OOBE: unknown level, using root.\n");
+        level = Level::Root;
+    }
+    if (level == Level::Wss) {
+        log::printf("OOBE: wss cannot be first interactive user, using root.\n");
+        level = Level::Root;
+    }
+
+    char password[PASSWORD_CAPACITY + 1];
+    char confirm[PASSWORD_CAPACITY + 1];
+    log::printf("Password (min 8 chars): ");
+    read_line(password, sizeof(password), true);
+    log::printf("Confirm password: ");
+    read_line(confirm, sizeof(confirm), true);
+    if (strcmp(password, confirm) != 0) {
+        log::printf("OOBE: passwords do not match.\n");
+        return true;
+    }
+    const usize pass_len = strlen(password);
+    if (pass_len < 8) {
+        log::printf("OOBE: password too short.\n");
+        return true;
+    }
+
+    // Ensure store exists (ramfs fallback is ok for live media).
+    refresh_store_base();
+    if (!vfs::resolve(STORE_PATH)) vfs::create_directory(STORE_PATH);
+
+    char error[128]; error[0] = '\0';
+    if (!create_account(STORE_PATH, level, name, password, error, sizeof(error))) {
+        log::printf("OOBE: failed to create account: %s\n", error[0] ? error : "error");
+        return true;
+    }
+    // Write active config.
+    if (vfs::create_directory("/sys/users/config") &&
+        vfs::create_directory("/sys/users/config/users")) {
+        char cfg[256]; usize n=0; cfg[0]='\0';
+        append(cfg, sizeof(cfg), n, "USER=");
+        append(cfg, sizeof(cfg), n, name);
+        append(cfg, sizeof(cfg), n, "\nGROUP=");
+        append(cfg, sizeof(cfg), n, level_name(level));
+        append(cfg, sizeof(cfg), n, "\nSHELL=%u@g~\n");
+        vfs::write_file(CONFIG_PATH, cfg, strlen(cfg), false);
+    }
+    log::printf("OOBE: account '%s' (%s) created.\n", name, level_name(level));
+    // Load config and authenticate.
+    g_boot_config.loaded = false;
+    load_boot_config();
+    if (login(name, password)) {
+        log::printf("Welcome, %s (%s).\n", g_session.name, level_name(g_session.level));
+        return true;
+    }
+    // Fallback: set session directly if login prompt flow expects it.
+    g_session.level = level;
+    g_session.authenticated = true;
+    copy_text(g_session.name, sizeof(g_session.name), name);
+    return true;
+}
+
 bool login_prompt() {
-    if (!accounts_present()) return true;
+    if (!accounts_present()) {
+        oobe_first_boot_setup();
+        return true;
+    }
 
     // Config was loaded at boot (before auth) because /sys/users may not be
     // readable by non-root sessions.  If it is missing, try once now.

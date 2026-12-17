@@ -713,10 +713,41 @@ bool exec(const char* command_line, int& exit_status) {
     // boot task may share the global stack, but every other task owns one:
     // sharing it lets a preempted job's interrupt frame be overwritten by a
     // different job, which turns the later iretq into a #GP.
-    const u64 syscall_top =
+    // A PTY-attached shell runs *inside* SYS_WNKA_SHELL, so its own kernel
+    // frames already occupy the task's syscall stack.  A program launched from
+    // that shell re-enters syscall_entry from the top of the same stack and
+    // would overwrite the outer frames (including run_attached's return
+    // address), which only shows up as a hang when the shell later exits.
+    // Give the nested user image its own temporary stack and restore the outer
+    // one as soon as it unwinds.
+    u64 saved_syscall_top = 0;
+    u8* nested_stack = nullptr;
+    u64 syscall_top =
         (self != nullptr && self->pid != 0 && self->syscall_stack_top != 0)
             ? self->syscall_stack_top
             : reinterpret_cast<u64>(g_syscall_stack + sizeof(g_syscall_stack) - 16 * 1024);
+    if (self != nullptr && self->shell_attached) {
+        saved_syscall_top = syscall_top;
+        nested_stack = static_cast<u8*>(
+            heap::kzalloc(task::SYSCALL_STACK_SIZE));
+        if (nested_stack == nullptr) {
+            release_pages(*process_pointer);
+            if (private_process && self != nullptr) {
+                load_root(previous_root);
+                self->user_process = nullptr;
+                self->cr3 = 0;
+                paging::destroy_user_root(process_pointer->root);
+                smp::current_cpu()->current_process =
+                    reinterpret_cast<u64>(&g_boot_process);
+                heap::kfree(process_pointer);
+            }
+            log::printf("exec: no memory for nested syscall stack.\n");
+            return false;
+        }
+        syscall_top = reinterpret_cast<u64>(
+            nested_stack + task::SYSCALL_STACK_SIZE - 128);
+        self->syscall_stack_top = syscall_top;
+    }
     gdt::set_kernel_stack(syscall_top);
     g_syscall_stack_top = syscall_top;
     syscall::close_all();
@@ -726,19 +757,38 @@ bool exec(const char* command_line, int& exit_status) {
     cpu->user_saved_kernel_rsp = 0;
     cpu->user_exit_pending = 0;
     g_running = true;
+    // Mark the attached shell as having a foreground program.  A Ctrl+C on
+    // its PTY master can then unwind this image without touching the terminal
+    // host or the window manager.
+    if (self != nullptr && self->shell_attached) {
+        self->shell_program_running = true;
+    }
 
     const u64 status = user_enter(image.entry, stack,
                                   &cpu->user_saved_kernel_rsp);
     exit_status = static_cast<int>(status);
 
+    if (self != nullptr && self->shell_attached) {
+        self->shell_program_running = false;
+    }
     g_running = false;
+    if (nested_stack != nullptr && self != nullptr) {
+        self->syscall_stack_top = saved_syscall_top;
+        g_syscall_stack_top = saved_syscall_top;
+        gdt::set_kernel_stack(saved_syscall_top);
+        heap::kfree(nested_stack);
+        nested_stack = nullptr;
+    }
     // A graphics client may own the framebuffer. Normal exit, Ctrl+C/fault
     // termination and any other unwind all return here, so force the terminal
     // back before the shell prints its status line.  Only the process that
     // entered graphics mode may release it; a forked child such as the
     // terminal must not steal the display from a still-running WM/server.
     console::release_graphics(self != nullptr ? self->pid : 0);
-    if (self != nullptr) self->is_user_task = false;
+    // SYS_WNKA_SHELL entered through a Linux syscall, so the calling task must
+    // stay marked as a user task after each nested program unwinds.  Clearing
+    // it made the final task::exit() zombie invisible to waitpid().
+    if (self != nullptr && !self->shell_attached) self->is_user_task = false;
     syscall::close_all();
     release_pages(*process_pointer);
     process_pointer->brk = process_pointer->brk_initial = process_pointer->brk_limit = 0;
@@ -752,7 +802,13 @@ bool exec(const char* command_line, int& exit_status) {
             reinterpret_cast<u64>(&g_boot_process);
         heap::kfree(process_pointer);
     }
-    if (self != nullptr) self->fd_table = nullptr;
+    // A PTY-attached shell stays alive after the program returns: restore its
+    // fd table so a later task switch does not replace it with the console
+    // default.  Ordinary callers drop the table they just closed.
+    if (self != nullptr) {
+        self->fd_table = (self->shell_attached && table != nullptr) ? table
+                                                                   : nullptr;
+    }
     return true;
 }
 
@@ -845,6 +901,43 @@ void terminate(int status) {
     smp::PerCpu* cpu = smp::current_cpu();
     cpu->user_exit_status = static_cast<u64>(static_cast<long long>(status));
     cpu->user_exit_pending = 1;
+}
+
+bool terminate_attached_program(void* pty, int status) {
+    // A byte written to a PTY master is consumed by the terminal host, not by
+    // the shell task running on the slave.  Find the shell bound to this exact
+    // PTY and arm its pending unwind; a global flag would let ^C in one window
+    // stop a program in another (or kill xserver itself).
+    task::Task* target = nullptr;
+    for (usize i = 0; i < task::count(); ++i) {
+        task::Task* t = task::at(i);
+        if (t == nullptr || !t->shell_attached || !t->shell_program_running ||
+            t->shell_pty != pty) {
+            continue;
+        }
+        if (t->state == task::TaskState::Running ||
+            t->state == task::TaskState::Ready ||
+            t->state == task::TaskState::Sleeping) {
+            target = t;
+            break;
+        }
+    }
+    if (target == nullptr) return false;
+
+    target->user_exit_status =
+        static_cast<u64>(static_cast<long long>(status));
+    target->user_exit_pending = 1;
+    for (u32 cpu_index = 0; cpu_index < gdt::MAX_CPUS; ++cpu_index) {
+        smp::PerCpu& cpu = smp::cpu_state(cpu_index);
+        if (cpu.current_task == reinterpret_cast<u64>(target)) {
+            cpu.user_exit_status = target->user_exit_status;
+            cpu.user_exit_pending = 1;
+        }
+    }
+    // The shell may be sleeping in the PTY read; make sure it reaches the
+    // syscall epilogue where the pending unwind is consumed.
+    task::wake(target->pid);
+    return true;
 }
 
 void fault(u64 vector, u64 error, u64 rip, u64 cr2) {

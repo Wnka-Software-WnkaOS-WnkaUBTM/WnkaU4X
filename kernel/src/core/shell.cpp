@@ -259,7 +259,8 @@ void command_help(char* args) {
         "  root rd|sda|sdaN   switch root: ram-disk or FAT32 disk/partition\n"
         "  mkfs [-n N|-p N] [-y] [-l]  format disk/partition (see help text)\n"
         "  mount [dev] [dir] mount FAT32; dir -> mount point (/mnt/p2)\n"
-        "  umount [dir]      detach the mounted FAT32 volume\n"        "  sync              flush FAT32 metadata/buffers to disk\n"
+        "  umount [dir]      detach the mounted FAT32 volume\n"
+        "  sync              flush FAT32 metadata/buffers to disk\n"
         "  lsblk             list the disk and its partitions\n"
         "  df                volume usage: clusters and MiB used/free\n"
         "  uptime            PIT tick counter\n"
@@ -3184,6 +3185,7 @@ void command_install(char* args) {
     char* p = skip_spaces(args);
     if (*p == '\0') {
         log::printf("Usage: install <disk> [-y] [-n data-partitions] [-u level:name:password] [-a active-name]\n");
+        log::printf("       install -exp-tuy   (experimental interactive installer)\n");
         log::printf("Example: install sda -y -u root:alice:rootpass123 -u user:bob:bobpass123 -a alice\n");
         log::printf("         install sda -y -n 2  (ESP + two data partitions)\n\n");
         print_partitions(block::selected());
@@ -3197,6 +3199,54 @@ void command_install(char* args) {
         token[token_len++] = *p++;
     }
     token[token_len] = '\0';
+
+    // Experimental interactive installer (TUY): install -exp-tuy
+    if (strcmp(token, "-exp-tuy") == 0 || strcmp(token, "--exp-tuy") == 0) {
+        log::printf("=== WnkaOS experimental installer (TUY) ===\n");
+        print_partitions(block::selected());
+        log::printf("Select disk (e.g. sda): ");
+        char diskbuf[32]; read_confirmation(diskbuf, sizeof(diskbuf));
+        char* dp = skip_spaces(diskbuf);
+        if (*dp == '\0') { log::printf("install: cancelled\n"); set_status(1); return; }
+        char dname[32]; usize dn=0; while (*dp && *dp!=' ' && *dp!='\t' && dn+1<sizeof(dname)) dname[dn++]=*dp++; dname[dn]='\0';
+        usize disk_index = 0; u32 part = 0; bool have_part=false;
+        if (!parse_mount_device(dname, strlen(dname), disk_index, part, have_part) || have_part) {
+            log::printf("install: unknown disk '%s'\n", dname); set_status(1); return;
+        }
+        char reason[96]; if (!installer::check_target(disk_index, reason, sizeof(reason))) { log::printf("install: %s\n", reason); set_status(1); return; }
+        log::printf("Data partitions count [1]: ");
+        char np[16]; read_confirmation(np, sizeof(np)); char* npp=skip_spaces(np);
+        u32 data_partitions_tuy = 1; if (*npp) { const char* nppc=npp; u64 c=0; if (parse_u64(nppc,c) && c>=1 && c<=8) data_partitions_tuy=(u32)c; }
+        InstallAccount accounts[8]; usize account_count=0; char active_name[users::NAME_CAPACITY]; active_name[0]='\0';
+        log::printf("Create user now? (y/n): ");
+        char yn[16]; read_confirmation(yn, sizeof(yn));
+        if (yn[0]=='y' || yn[0]=='Y') {
+            log::printf("Level (root/user) [user]: "); char lvl[16]; read_confirmation(lvl,sizeof(lvl)); char* lv=skip_spaces(lvl); if(*lv=='\0'){lvl[0]='u';lvl[1]='s';lvl[2]='e';lvl[3]='r';lvl[4]='\0'; lv=lvl;}
+            log::printf("User name: "); char uname[32]; read_confirmation(uname,sizeof(uname)); char* un=skip_spaces(uname);
+            log::printf("Password: "); char pw[64]; read_confirmation(pw,sizeof(pw)); char* pwv=skip_spaces(pw);
+            char spec[160]; usize sl=0; const char* parts[3]={lv,un,pwv}; for(int pi=0;pi<3;++pi){ const char* s=parts[pi]; while(*s && sl+1<sizeof(spec)) spec[sl++]=*s++; if(pi<2 && sl+1<sizeof(spec)) spec[sl++]=':'; } spec[sl]='\0';
+            char err[96]; err[0]='\0'; if (un[0] && pwv[0] && parse_install_account(spec, accounts[account_count], err, sizeof(err))) { accounts[account_count].active=true; ++account_count; memcpy(active_name, accounts[0].name, strlen(accounts[0].name)+1); }
+            else { log::printf("install: user skipped (%s)\n", err[0]?err:"invalid"); }
+        }
+        const block::BlockDevice* dev = block::at(disk_index);
+        const u64 size_mb = dev->sector_count * 512 / (1024 * 1024);
+        log::printf("Target disk : %s (%llu MiB)\n", dev->name, (unsigned long long)size_mb);
+        log::printf("WARNING: this will erase the target disk.\nType 'yes' to install: ");
+        char confirm[16]; read_confirmation(confirm, sizeof(confirm));
+        if (strcmp(confirm, "yes") != 0) { log::printf("install: aborted\n"); set_status(1); return; }
+        installer::AccountSpec specs[8];
+        for (usize i = 0; i < account_count; ++i) {
+            specs[i].level = users::Level::User;
+            users::level_from_name(accounts[i].level, specs[i].level);
+            specs[i].name = accounts[i].name;
+            specs[i].password = accounts[i].password;
+            specs[i].active = accounts[i].active;
+        }
+        const bool ok = installer::install(disk_index, install_progress, nullptr, specs, account_count, data_partitions_tuy);
+        for (usize i = 0; i < account_count; ++i) memset(accounts[i].password, 0, sizeof(accounts[i].password));
+        if (!ok) { log::printf("install: failed (see log)\n"); set_status(1); return; }
+        log::printf("install: complete. Reboot to start WnkaOS from %s.\n", dname); set_status(0); return;
+    }
 
     bool assume_yes = false;
     u32 data_partitions = 1;
@@ -3942,6 +3992,18 @@ void run_attached() {
                 continue;
             }
             const char c = static_cast<char>(input);
+            // ^C cancels the line and stops only the foreground program.
+            // kill_all() here would also tear down wnka-term, xserver and
+            // TinyWM while the user only wanted to stop vi.
+            if (static_cast<u8>(c) == 0x03 || keyboard::check_ctrl_c()) {
+                // A foreground program is stopped when ^C is written to the
+                // PTY master, so by the time the shell sees a leftover ^C
+                // there is nothing to terminate; just cancel the line.
+                log::printf("^C\n");
+                length = 0;
+                log::printf("WnShellUX 0.01:/> ");
+                continue;
+            }
             if (c == '\r' || c == '\n') {
                 log::printf("\n");
                 break;
@@ -4012,11 +4074,12 @@ WNK_NORETURN void run() {
             }
             continue;
         }
-        // Ctrl+C requests termination of every background task.
+        // Ctrl+C terminates only the foreground program.  kill_all() used to
+        // tear down every task here, which also killed xserver, TinyWM and the
+        // wnka-term PTY host when ^C was pressed inside a terminal window.
         if (static_cast<u8>(input) == 0x03 || keyboard::check_ctrl_c()) {
             log::printf("^C\n");
-            task::kill_all();
-            if (user::active()) user::terminate(-15);
+            if (user::active()) user::terminate(-130);
             g_length = 0; // discard the partially typed line
             prompt();
             escape_state = 0;

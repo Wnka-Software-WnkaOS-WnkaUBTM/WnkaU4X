@@ -210,12 +210,14 @@ bool publish_keyboard(const Report& report) {
 }
 
 void publish_mouse(const Report& report) {
-    if (report.protocol != 2 || report.length < 4) return;
+    if (report.protocol != 2 || report.length < 3) return;
     input::Event event;
     event.type = input::Type::Pointer;
     event.buttons = static_cast<u8>(report.bytes[0] & 0x07);
     event.dx = static_cast<i8>(report.bytes[1]);
-    event.dy = static_cast<i8>(report.bytes[2]);
+    // USB HID boot mouse: positive Y is down; kernel/PS2 convention here is
+    // positive Y = up (xserver subtracts dy), so invert.
+    event.dy = static_cast<i8>(-static_cast<i8>(report.bytes[2]));
     input::publish(event);
 }
 

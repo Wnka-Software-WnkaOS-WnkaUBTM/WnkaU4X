@@ -33,8 +33,13 @@ LINUX_SOURCES     := $(wildcard linux-progs/*.c) \
                      $(wildcard linux-progs/x11/*.c) \
                      $(wildcard linux-progs/x11/*.h) \
                      $(wildcard linux-progs/x11/X11/*.h) \
-                     tools/build-linux-progs.sh
+                     tools/build-linux-progs.sh tools/gcc-x86-64-v1
 LINUX_STAMP       := build/.linux-progs.stamp
+
+# Private baseline x86-64 (v1) glibc used by every Linux-side static binary.
+GLIBC_V1_VERSION  := 2.44
+GLIBC_V1_PREFIX   := $(CURDIR)/build/glibc-v1
+GLIBC_V1_STAMP    := build/.glibc-v1.stamp
 
 # WBLibC is a separate C library for the native int 0x80 ABI.  It must not
 # share sources, flags or artifacts with the LSSFWO/Linux program build above.
@@ -46,18 +51,19 @@ WBLIBC_STAMP   := build/.wblibc.stamp
 
 BUSYBOX_VERSION := 1.36.1
 BUSYBOX_SOURCES := third_party/busybox-$(BUSYBOX_VERSION).tar.bz2 \
-                   tools/build-busybox.sh
+                   tools/build-busybox.sh tools/gcc-x86-64-v1
 BUSYBOX_STAMP   := build/.busybox.stamp
 
 # A static GNU assembler for the guest, built from vendored binutils sources.
 AS_VERSION  := 2.47
-AS_SOURCES  := third_party/binutils-$(AS_VERSION).tar.xz tools/build-as.sh
+AS_SOURCES  := third_party/binutils-$(AS_VERSION).tar.xz tools/build-as.sh \
+               tools/gcc-x86-64-v1
 AS_STAMP    := build/.as.stamp
 
 # Static TinyCC for in-guest C compilation, built from a vendored snapshot.
 TCC_VERSION  := 0.9.28rc
 TCC_SOURCES  := third_party/tcc-$(TCC_VERSION).tar.xz tools/build-tcc.sh \
-                initrd/docs/tcc-input.c initrd/docs/tcc-test.c \
+                tools/gcc-x86-64-v1 initrd/docs/tcc-input.c initrd/docs/tcc-test.c \
                 initrd/docs/tcc-libc-test.c $(wildcard initrd/tcc/include/*.h) \
                 $(wildcard initrd/tcc-libc/*)
 TCC_STAMP    := build/.tcc.stamp
@@ -81,10 +87,11 @@ OVMF_CODE ?= /usr/share/edk2/x64/OVMF_CODE.4m.fd
 OVMF_VARS ?= /usr/share/edk2/x64/OVMF_VARS.4m.fd
 
 QEMU ?= qemu-system-x86_64
-# Host glibc 2.44 static binaries are built for x86-64-v3 (their ELF note says
-# so and they contain VEX instructions).  QEMU's default CPU is too old: it has
-# no XSAVE/AVX, so glibc faults with #UD in _dl_aux_init.  Keep this flag here
-# so ordinary runs and the ABI regression test use the same CPU model.
+# All Linux-side binaries are built with tools/gcc-x86-64-v1 against a private
+# baseline glibc, so they only require x86-64 v1.  Use a plain qemu64 CPU to
+# verify that no AVX/XSAVE requirement sneaks back in; ordinary runs and the
+# ABI regression test share the same model.  +rdrand mirrors the target
+# Pentium/G3540-class CPU and is not part of any x86-64-v2/v3 requirement.
 # SMP boot regression: four logical CPUs by default.  Override with
 # `make run SMP=1` to exercise the legacy single-core handoff path.
 SMP ?= 4
@@ -94,7 +101,7 @@ SMP ?= 4
 # the screen freezes right after the magenta bar).  The SMP regression test
 # rebuilds the image with MEDIA_SMP=true to exercise that path under QEMU.
 MEDIA_SMP ?= false
-QEMUFLAGS ?= -cpu max -machine q35 -m 1024 -smp $(SMP) \
+QEMUFLAGS ?= -cpu qemu64,+rdrand -machine q35 -m 1024 -smp $(SMP) \
              -drive if=pflash,format=raw,readonly=on,file=$(OVMF_CODE) \
              -drive if=pflash,format=raw,file=build/OVMF_VARS.fd \
              -drive if=none,id=bootdisk,format=raw,file=$(IMAGE) \
@@ -106,7 +113,7 @@ QEMUFLAGS ?= -cpu max -machine q35 -m 1024 -smp $(SMP) \
              -device ide-hd,drive=datadisk2,bus=ahci0.1 \
 			 -device ich9-usb-ehci1,id=ehci0 \
     		 -device usb-kbd,bus=ehci0.0
-.PHONY: all kernel bootloader user-programs linux-progs wblibc busybox as tcc \
+.PHONY: all kernel bootloader glibc-v1 user-programs linux-progs wblibc busybox as tcc \
         guest-bin kmods image run run-headless test-lssfwo test-linux-abi \
         test-install test-users test-usb test-ehci test-ehci-hid test-xhci test-xhci-fs test-smp test-highmem print-qemuflags clean
 
@@ -130,9 +137,18 @@ user-programs: $(USER_PROGRAMS)
 	@mkdir -p $(INITRD_DIR)/programs
 	cp -f $(USER_PROGRAMS) $(INITRD_DIR)/programs/
 
+# Build the private baseline glibc once; all Linux-side binaries link against
+# it through tools/gcc-x86-64-v1.
+$(GLIBC_V1_STAMP): tools/build-glibc-v1.sh tools/gcc-x86-64-v1
+	@mkdir -p build
+	WNKA_GLIBC_V1="$(GLIBC_V1_PREFIX)" sh tools/build-glibc-v1.sh >/dev/null
+	@touch $@
+
+glibc-v1: $(GLIBC_V1_STAMP)
+
 # LSSFWO test programs are host-built; make them part of `image` so a
 # source change is always compiled instead of reusing an old initrd binary.
-$(LINUX_STAMP): $(LINUX_SOURCES)
+$(LINUX_STAMP): $(LINUX_SOURCES) $(GLIBC_V1_STAMP)
 	@mkdir -p build
 	sh tools/build-linux-progs.sh >/dev/null
 	@touch $@
@@ -148,7 +164,7 @@ $(WBLIBC_STAMP): $(WBLIBC_SOURCES)
 wblibc: $(WBLIBC_STAMP)
 
 # Static busybox is built from a vendored tarball, so no network is needed.
-$(BUSYBOX_STAMP): $(BUSYBOX_SOURCES)
+$(BUSYBOX_STAMP): $(BUSYBOX_SOURCES) $(GLIBC_V1_STAMP)
 	@mkdir -p build
 	sh tools/build-busybox.sh >/dev/null
 	@touch $@
@@ -156,14 +172,14 @@ $(BUSYBOX_STAMP): $(BUSYBOX_SOURCES)
 busybox: $(BUSYBOX_STAMP)
 
 # Static guest GNU as is built from vendored binutils sources, like busybox.
-$(AS_STAMP): $(AS_SOURCES)
+$(AS_STAMP): $(AS_SOURCES) $(GLIBC_V1_STAMP)
 	@mkdir -p build
 	sh tools/build-as.sh >/dev/null
 	@touch $@
 
 as: $(AS_STAMP)
 
-$(TCC_STAMP): $(TCC_SOURCES)
+$(TCC_STAMP): $(TCC_SOURCES) $(GLIBC_V1_STAMP)
 	@mkdir -p build
 	sh tools/build-tcc.sh >/dev/null
 	@touch $@

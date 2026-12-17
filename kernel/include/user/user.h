@@ -45,6 +45,10 @@ bool map_framebuffer(u64& address);
 
 bool active();
 
+// Stops only the foreground program of the PTY-attached shell bound to `pty`.
+// Used by Ctrl+C so xserver, TinyWM, wnka-term and the shell itself survive.
+bool terminate_attached_program(void* pty, int status);
+
 // True when [address, address+length) is mapped user memory (range checks for
 // pointers received from ring 3).
 bool valid_user_range(u64 address, u64 length);

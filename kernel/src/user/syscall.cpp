@@ -11,6 +11,7 @@
 #include "drivers/random.h"
 #include "drivers/rtc.h"
 #include "drivers/mouse.h"
+#include "drivers/usb_hid.h"
 #include "core/string.h"
 #include "core/spinlock.h"
 #include "fs/vfs.h"
@@ -26,7 +27,7 @@ extern "C" void fork_child_exit(void);
 
 namespace syscall {
 
-volatile bool g_shell_bridge_active = false;
+volatile unsigned g_shell_bridge_count = 0;
 
 // Copies to/from user memory after validating every byte against the active
 // process's page tables.  Shared with user::execve() via user/syscall.h.
@@ -52,7 +53,7 @@ bool copy_string(char* destination, usize capacity, u64 source) {
 namespace {
 
 constexpr int FIRST_FD = 3;          // ordinary open() starts after the console
-constexpr int MAX_FDS = 32;          // 0..2 are the default stdin/stdout/stderr
+constexpr int MAX_FDS = 64;          // 0..2 are the default stdin/stdout/stderr
 constexpr int EMFILE = 24;
 constexpr u64 MAX_IO = 1u << 20;     // 1 MiB per read/write call
 constexpr usize PATH_MAX = vfs::NAME_CAPACITY;
@@ -199,7 +200,59 @@ void reset_table(FdTable* table) {
     }
 }
 
-void reset_descriptors() { reset_table(g_active_table); }
+// WnShellUX attached to a PTY (SYS_WNKA_SHELL) must keep fd 0/1/2 across
+// user::exec() and SYS_EXIT.  A plain reset would call pty_close(), free the
+// slave PtyEnd and leave the shell reading/writing the physical console after
+// a child program (for example vi) exits.  dup2() makes all three descriptors
+// share one OpenFile, so the original objects (and their close hooks) must be
+// preserved in place instead of being copied per descriptor.
+void close_all_keep_stdio() {
+    FdTable* table = g_active_table;
+    OpenFile* keep_file[3] = {nullptr, nullptr, nullptr};
+    bool keep_used[3] = {false, false, false};
+    for (int fd = 0; fd < 3; ++fd) {
+        Descriptor& desc = table->fds[fd];
+        if (desc.used && desc.file != nullptr) {
+            keep_file[fd] = desc.file;
+            keep_used[fd] = true;
+        }
+    }
+
+    for (usize i = 0; i < MAX_FDS; ++i) {
+        if (i < 3 && keep_used[i]) continue;
+        Descriptor& desc = table->fds[i];
+        if (desc.used) release(desc.file);
+        desc.file = nullptr;
+        desc.used = false;
+    }
+    // Do not sweep table->files here: fork() clones descriptors that point at
+    // OpenFile objects owned by another table.  release() already clears an
+    // OpenFile when its last reference is gone; zeroing live slots corrupts the
+    // surviving descriptors and breaks the PTY after a program exits.
+
+    static const int console_flags[3] = {O_RDONLY, O_WRONLY, O_WRONLY};
+    for (int fd = 0; fd < 3; ++fd) {
+        Descriptor& desc = table->fds[fd];
+        if (keep_used[fd]) {
+            desc.file = keep_file[fd];
+            desc.used = true;
+            continue;
+        }
+        OpenFile* file = allocate_open_file(table, nullptr, console_flags[fd], 0);
+        if (file == nullptr) continue;
+        desc.file = file;
+        desc.used = true;
+    }
+}
+
+void reset_descriptors() {
+    task::Task* self = task::current();
+    if (self != nullptr && self->shell_attached) {
+        close_all_keep_stdio();
+        return;
+    }
+    reset_table(g_active_table);
+}
 
 int allocate_descriptor(vfs::Node* node, int flags, int first_fd = FIRST_FD) {
     FdTable* table = g_active_table;
@@ -257,7 +310,9 @@ void syscall_wait(void) {
     if (self != nullptr && self->is_user_task) {
         task::sleep_ticks(1);
     } else {
-        syscall_wait();
+        // Kernel tasks (including the PTY-attached in-kernel shell) must not
+        // recurse here.  Park until the next interrupt, then re-check the ring.
+        asm volatile("hlt" : : : "memory");
     }
 }
 
@@ -418,7 +473,7 @@ i64 linux_pipe2(u64 array, u64 flags) {
 // master/slave readiness plus hang-up when the other side closes.
 namespace {
 
-constexpr int MAX_PTYS = 8;
+constexpr int MAX_PTYS = 32;
 constexpr usize PTY_CAPACITY = 4096;
 
 constexpr u32 TTY_ISIG = 0x0001;
@@ -556,6 +611,16 @@ i64 pty_master_write(PtyEnd* end, const u8* buffer, usize length) {
 
     for (usize i = 0; i < length; ++i) {
         u8 byte = buffer[i];
+        // The PTY slave may be running a program that does not implement ^C
+        // itself (BusyBox vi just prints "not implemented").  Stop only the
+        // foreground program of the shell bound to this PTY.
+        if (byte == 0x03 &&
+            user::terminate_attached_program(pty, -130)) {
+            // Consumed by the attached shell as a foreground-program stop.
+            // Do not also deliver it to the slave: the returning shell would
+            // read ^C as a new line edit and try to terminate itself.
+            continue;
+        }
         if (icrnl && byte == '\r') byte = '\n';
         if (canonical) {
             if (byte == 0x7f || byte == '\b') {
@@ -640,6 +705,18 @@ i64 pty_write_node(vfs::Node* node, const u8* buffer, usize length) {
     PtyEnd* end = reinterpret_cast<PtyEnd*>(node);
     return end->master ? pty_master_write(end, buffer, length)
                        : pty_slave_write(end, buffer, length);
+}
+
+Pty* kernel_fd_pty(int fd) {
+    Descriptor* desc = descriptor(static_cast<u64>(fd));
+    if (desc == nullptr || desc->file->node == nullptr) return nullptr;
+    vfs::Node* node = desc->file->node;
+    if (node->device == nullptr ||
+        node->device->read != pty_read_node ||
+        node->device->write != pty_write_node) {
+        return nullptr;
+    }
+    return reinterpret_cast<PtyEnd*>(node)->pty;
 }
 
 i64 pty_ioctl_node(vfs::Node* node, u64 request, u64 arg) {
@@ -875,8 +952,11 @@ constexpr int SOCK_NONBLOCK_FLAG = 0x800;
 constexpr int SOCK_CLOEXEC_FLAG = 0x80000;
 constexpr usize SOCKET_BUFFER = 16384;
 constexpr usize SOCKET_PATH_MAX = 108;
-constexpr usize MAX_SOCKETS = 24;
-constexpr usize MAX_PENDING = 8;
+// Each AF_UNIX connection consumes two endpoints (client + accepted server
+// side), so 32 X11 clients need 64 endpoints plus the listener and a few
+// socketpair()-based tests.
+constexpr usize MAX_SOCKETS = 128;
+constexpr usize MAX_PENDING = 32;
 constexpr u64 SO_ERROR_OPTION = 4;
 
 struct SocketEnd {
@@ -1939,6 +2019,9 @@ u64 do_fb_map(u64 address) {
 }
 
 u64 do_mouse_state(u64 address) {
+    // USB HID mice/keyboards are polled (no IRQ path). Poll here so
+    // userspace (xserver/TinyWM) sees USB mouse movement even without keypresses.
+    usb::hid::poll_input();
     const mouse::State state = mouse::read();
     MouseState out;
     out.dx = state.dx;
@@ -3189,15 +3272,21 @@ void handle_linux(LinuxFrame* frame) {
             self->shell_attached = true;
             self->shell_in_fd = static_cast<int>(a1);
             self->shell_out_fd = static_cast<int>(a2);
-            g_shell_bridge_active = true;
+            self->shell_pty = kernel_fd_pty(static_cast<int>(a1));
+            self->shell_program_running = false;
+            __atomic_fetch_add(&g_shell_bridge_count, 1u, __ATOMIC_ACQ_REL);
             shell::run_attached(); // returns after `exit`
-            g_shell_bridge_active = false;
+            __atomic_fetch_sub(&g_shell_bridge_count, 1u, __ATOMIC_ACQ_REL);
             self->shell_attached = false;
             self->shell_in_fd = -1;
             self->shell_out_fd = -1;
-            user::terminate(0);
-            result = 0;
-            break;
+            self->shell_pty = nullptr;
+            self->shell_program_running = false;
+            // The attached shell ran programs through user::exec(), which
+            // released the caller's original user image.  There is nowhere to
+            // sysretq to, so finish this task directly; its parent waits on it.
+            task::exit(0);
+            return;
         }
         case SYS_MOUSE_STATE: {                                          // 1002
             struct WNK_PACKED MouseState {

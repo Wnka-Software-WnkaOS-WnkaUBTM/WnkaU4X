@@ -194,42 +194,38 @@ Additionally: `sysretq` forms selectors `CS=0x33`, `SS=0x2b`, so valid
 descriptors at these indexes were added to the GDT, and the TSS was moved to
 `0x38`.
 
-3. **The QEMU CPU must match the ISA required by the static binary.** Host glibc
-   2.44 is built with an x86-64-v3 minimum: `readelf -n linux-hello` shows
-   `x86 ISA needed: x86-64-baseline, x86-64-v2, x86-64-v3`. At `0x428385` in
-   `_dl_aux_init` there is the VEX instruction `c5 f9 ef c0`
-   (`vpxor %xmm0,%xmm0,%xmm0`). On a normal QEMU boot without `-cpu max`, CPUID
-   does not report XSAVE/AVX, the kernel correctly leaves `CR4=0x668` (bit 18
-   OSXSAVE clear) and XCR0 disabled — the VEX instruction raises `#UD`
-   (`exception 6`, `error=0`, `rip=0x428385`), hence `exit status 134`. In the
-   successful test `-cpu max` was used: `CR4=0x40668`, `XCR0=0x7`, `AVX` in
-   `cpuid`. The binaries were byte-for-byte identical (SHA-256 `9424c58e...`),
-   so the issue was not the build but two different QEMU configurations: the
-   `-cpu max` flag was only in the test script. Now `-cpu max` is set once in
-   `QEMUFLAGS` in `Makefile`, and `tools/test-lssfwo.sh` picks up the same flags
-   via `print-qemuflags`; the test additionally checks for `AVX` in `cpuid`
-   output. The kernel was not changed: CPUID/CR4/XCR0 and page checks remain
-   enabled.
+3. **Static Linux programs are built for baseline x86-64 (v1), not v3.** The
+   distribution glibc 2.44 on this host is built for x86-64-v3: its ELF note
+   demands v2/v3 and `_dl_aux_init` contains VEX code, which faulted with `#UD`
+   on a plain QEMU CPU. Instead of forcing `-cpu max`, the project now builds
+   its own glibc with `-march=x86-64` under `build/glibc-v1` and links every
+   Linux-side binary through `tools/gcc-x86-64-v1`. `readelf -n linux-hello`
+   now reports `x86 ISA needed: x86-64-baseline`, and `QEMUFLAGS` uses plain
+   `-cpu qemu64`. libgcc still contains CPU-dispatched AVX helpers, but they
+   are reachable only through IFUNC resolvers on CPUs that advertise the
+   feature; the required ISA level stays baseline. The kernel was not changed:
+   CPUID/CR4/XCR0 and page checks remain enabled.
 
 ## Verification
 
 ```sh
-sh tools/build-linux-progs.sh   # build test programs
-sh tools/build-busybox.sh       # build static busybox
-sh tools/build-as.sh            # build static GNU as
-sh tools/build-tcc.sh           # build static TinyCC
-make test-lssfwo               # boot QEMU, run programs and busybox
+make glibc-v1                  # build the private baseline glibc once
+sh tools/build-linux-progs.sh  # build test programs
+sh tools/build-busybox.sh      # build static busybox
+sh tools/build-as.sh           # build static GNU as
+sh tools/build-tcc.sh          # build static TinyCC
+make test-lssfwo               # boot QEMU with -cpu qemu64, run programs
 make test-linux-abi            # old alias for test-lssfwo
-make run-headless              # normal boot with the same QEMUFLAGS (-cpu max)
+make run-headless              # normal boot with the same QEMUFLAGS
 ```
 
-If QEMU is started manually, `-cpu max` (or another CPU with XSAVE/AVX) is
-mandatory for static glibc programs: they declare the x86-64-v3 requirement in
-ELF themselves.
+If QEMU is started manually, no special CPU model is needed: the static
+programs declare only `x86-64-baseline` in their ELF notes.
 
 `tools/test-lssfwo.sh` checks:
 
-- `AVX` in `cpuid` — the CPU matches x86-64-v3;
+- every static ELF in `initrd/programs` has `x86 ISA needed: x86-64-baseline`
+  and no v2/v3/v4 requirement;
 - `secure: ChaCha20(...)` — the DRBG was seeded from RDSEED/RDRAND;
 - `/abi-hardening` — getrandom lengths 1/7/8/9/255/512, canary after a partial
   block, invalid pointer/flags, `openat` with AT_FDCWD, absolute paths, valid/

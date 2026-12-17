@@ -5,6 +5,8 @@
 #include "console/serial.h"
 #include "core/log.h"
 #include "core/string.h"
+#include "drivers/usb_hid.h"
+#include "sys/input.h"
 #include "task/task.h"
 #include "user/user.h"
 
@@ -159,8 +161,17 @@ i64 read(char* out, usize length) {
         int c = keyboard::getchar();
         if (c < 0) c = serial::try_getc();
         if (c < 0) {
-            asm volatile("hlt");
-            continue;
+            // USB HID keyboards are polled (no IRQ path). Poll here so
+            // console Linux apps (busybox sh/cat/vi on /dev/tty) receive keys
+            // even when no PS/2 IRQ wakes the CPU out of hlt.
+            ::usb::hid::poll_input();
+            input::dispatch();
+            c = keyboard::getchar();
+            if (c < 0) c = serial::try_getc();
+            if (c < 0) {
+                asm volatile("hlt");
+                continue;
+            }
         }
         if (c == '\r' && (t.c_iflag & ICRNL) != 0) c = '\n';
         const char ch = static_cast<char>(c);

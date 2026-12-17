@@ -12,6 +12,16 @@ constexpr usize BUFFER_SIZE = 256;
 volatile char g_buffer[BUFFER_SIZE];
 volatile usize g_head = 0;
 volatile usize g_tail = 0;
+
+// HID has no interrupt path; poll it at most once per scheduler tick so the
+// poll()/read() pair on stdin cannot enqueue the same report twice.
+void poll_usb_keyboard() {
+    static volatile u64 last_tick = ~0ULL;
+    const u64 now = timer::ticks();
+    if (now == last_tick) return;
+    last_tick = now;
+    usb::hid::poll_input();
+}
 bool g_shift = false;
 bool g_caps = false;
 bool g_num_led = true;
@@ -91,7 +101,7 @@ void init() {
 int getchar() {
     // WnShellUX inside TinyWM: the in-kernel shell reads its line discipline
     // from the PTY slave inherited from wnka-term instead of the console.
-    if (syscall::g_shell_bridge_active) {
+    if (__atomic_load_n(&syscall::g_shell_bridge_count, __ATOMIC_ACQUIRE) != 0) {
         task::Task* self = task::current();
         if (self != nullptr && self->shell_attached && self->shell_in_fd >= 0) {
             unsigned char byte = 0;
@@ -104,7 +114,7 @@ int getchar() {
     // endpoint IRQ path yet). Do it here so every consumer - login prompts,
     // the shell, TTY reads, user-space stdin and the editor - sees a USB
     // keyboard without an explicit `hid` command.
-    usb::hid::poll_input();
+    poll_usb_keyboard();
     if (g_head == g_tail) return -1;
     char c = g_buffer[g_tail];
     g_tail = (g_tail + 1) % BUFFER_SIZE;
@@ -116,7 +126,7 @@ bool available() {
     // polling.  getchar() already does this, but poll()/select() on stdin only
     // calls available().  Without this a real QEMU window's USB keyboard never
     // wakes the X server (serial input masked the bug in headless tests).
-    usb::hid::poll_input();
+    poll_usb_keyboard();
     return g_head != g_tail;
 }
 
@@ -248,12 +258,28 @@ void handle_scancode(u8 scancode) {
         return;
     }
 
+    // PS/2 set 1 scancode 0x56: Non-US backslash/pipe key (102-key layouts),
+    // physically near Left Shift / Right Shift depending on layout.
+    if (code == 0x56) {
+        push(g_shift ? '|' : '\\');
+        return;
+    }
+
     if (code < sizeof(kScancodeMap)) {
         char c = kScancodeMap[code];
         if (c != 0) {
             char modulated = apply_modifiers(c);
             if (g_ctrl && (modulated == 'c' || modulated == 'C')) {
-                g_ctrl_c_pending = true;
+                // Inside TinyWM the byte belongs to the focused PTY: xserver
+                // reads stdin and forwards it to wnka-term, whose attached
+                // shell stops only the active program.  A global pending flag
+                // here would let the timer kill xserver/TinyWM/wnka-term.
+                if (__atomic_load_n(&syscall::g_shell_bridge_count,
+                                    __ATOMIC_ACQUIRE) != 0) {
+                    push(0x03);
+                } else {
+                    g_ctrl_c_pending = true;
+                }
             } else {
                 push(modulated);
             }

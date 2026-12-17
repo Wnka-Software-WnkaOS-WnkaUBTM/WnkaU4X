@@ -3,6 +3,7 @@
 #include "arch/io.h"
 #include "core/log.h"
 #include "task/task.h"
+#include "user/syscall.h"
 #include "user/user.h"
 
 namespace {
@@ -54,7 +55,11 @@ void on_irq() {
     // While a user program runs, ^C terminates it.  In the shell the flag is
     // left pending so the shell input loop can act on it (kill background
     // jobs) instead of the timer silently consuming it.
-    if (user::active() && keyboard::check_ctrl_c()) {
+    // With a PTY-attached shell, Ctrl+C travels as 0x03 through the terminal
+    // and is handled there.  Never terminate an arbitrary active user process
+    // (xserver, TinyWM or the terminal host) from the timer in that case.
+    if (user::active() && keyboard::check_ctrl_c() &&
+        __atomic_load_n(&syscall::g_shell_bridge_count, __ATOMIC_ACQUIRE) == 0) {
         log::printf("\n^C received, terminating user process.\n");
         user::terminate(-130);
     }

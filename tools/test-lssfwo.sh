@@ -59,7 +59,7 @@ root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 qemu=${QEMU:-qemu-system-x86_64}
 vars=${OVMF_VARS:-/usr/share/edk2/x64/OVMF_VARS.4m.fd}
 # Use the very same QEMU configuration as `make run`; the previous copies
-# diverged (-cpu max only here), which hid the #UD in an ordinary boot.
+# diverged and hid ABI failures that ordinary boots would show.
 qemuflags=${QEMUFLAGS:-$(make -s -C "$root" print-qemuflags)}
 
 make -C "$root" image MEDIA_SMP=true >/dev/null
@@ -70,15 +70,15 @@ trap 'rm -f "$out"' EXIT
 
 (
     # A clean build writes a larger initrd (the static GNU as), so a fixed
-    # initial delay can miss shell startup on a cold cache.  Probe with cpuid
-    # until its AVX feature line appears instead of guessing a sleep value.
+    # initial delay can miss shell startup on a cold cache.  Wait for the
+    # shell config line instead of guessing a sleep value; this also works
+    # with the baseline qemu64 CPU, which deliberately has no AVX.
     ready=0
     i=0
     while [ "$i" -lt 40 ]; do
-        printf 'cpuid\r'
         i=$((i + 1))
         sleep 1
-        if grep -a -q 'Features.*AVX' "$out"; then
+        if grep -a -q 'disable_shell=0' "$out"; then
             ready=1
             break
         fi
@@ -87,6 +87,12 @@ trap 'rm -f "$out"' EXIT
         printf 'suite-ready-timeout\r'
     fi
     sleep 1
+    # A fresh live image starts with the first-boot OOBE prompt.  Skip it
+    # explicitly so the first real command is not consumed as the answer.
+    if grep -a -q 'Create account now?' "$out"; then
+        printf 'n\r'
+        sleep 1
+    fi
     printf 'random 1\r'
     sleep 1
     printf 'kmod status\r'
@@ -263,7 +269,25 @@ check_plain() {
     fi
 }
 
-check 'AVX' 'QEMU CPU provides AVX (x86-64-v3, required by static glibc)'
+# Host-side guard: every static Linux program must require only x86-64 v1.
+# `x86 ISA used` may still list higher levels for libgcc's CPU-dispatched
+# helpers; `x86 ISA needed` is the actual runtime requirement.
+elf_fail=0
+for path in "$root"/initrd/programs/*; do
+    [ -f "$path" ] || continue
+    file "$path" | grep -a -q ELF || continue
+    notes=$(readelf -n "$path" 2>/dev/null | grep -a 'x86 ISA needed' || true)
+    if printf '%s\n' "$notes" | grep -a -q -E 'x86-64-v[234]'; then
+        printf 'FAIL  %s still requires %s\n' "$(basename "$path")" \
+            "$(printf '%s\n' "$notes" | sed 's/^ *//')"
+        elf_fail=1
+    fi
+done
+if [ "$elf_fail" -eq 0 ]; then
+    printf 'PASS  static programs require only x86-64-baseline\n'
+else
+    fail=1
+fi
 # WnkaUBTM parks APs in long mode via UEFI MP Services before ExitBootServices;
 # the kernel releases them from WnkaBTIN v4 and runs a spinlock counter test.
 check 'WnkaUBTM 0\.0\.5v Direct' 'bootloader reports version 0.0.5v Direct'
@@ -461,11 +485,11 @@ check_plain 'OS        : WnkaU4X (build) ppav (pre-pre-alpha-version)' \
 check_plain 'Bootloader: WnkaUBTM' 'fetch reports WnkaUBTM bootloader'
 check_plain 'Kernel    : Linux 6\.1\.0-wnka' 'fetch reads uname'
 check_plain 'Host      : wnka' 'fetch reads gethostname'
-if sed -e 's/\x1b\[[0-9;]*m//g' "$out" | grep -a -q 'WnkaOS 0.02v'; then
-    printf 'FAIL  no stale WnkaOS 0.02v Direct label\n'
+if sed -e 's/\x1b\[[0-9;]*m//g' "$out" | grep -a -q 'WnkaOS 0\.0[12]v'; then
+    printf 'FAIL  stale WnkaOS version label is still present\n'
     fail=1
 else
-    printf 'PASS  no stale WnkaOS 0.02v Direct label\n'
+    printf 'PASS  no stale WnkaOS version label\n'
 fi
 for name in dev-null-open dev-null-write dev-null-read dev-null-isatty-false \
              dev-zero-open dev-zero-read dev-zero-write-discard \

@@ -34,12 +34,14 @@ u8 usage_to_scancode(u8 usage) {
         case 0x2F: return 0x1A; // [
         case 0x30: return 0x1B; // ]
         case 0x31: return 0x2B; // backslash
+        case 0x32: return 0x2B; // Non-US #/~ (maps to backslash on US set-1)
         case 0x33: return 0x27; // ;
         case 0x34: return 0x28; // '
         case 0x35: return 0x29; // `
         case 0x36: return 0x33; // ,
         case 0x37: return 0x34; // .
         case 0x38: return 0x35; // /
+        case 0x64: return 0x56; // Non-US \| (key near right shift / left shift on 102-key)
         case 0x39: return 0x3A; // CapsLock
         case 0x3A: return 0x3B; // F1
         case 0x3B: return 0x3C; // F2

@@ -104,6 +104,10 @@ struct Task {
     bool shell_attached;
     int shell_in_fd;
     int shell_out_fd;
+    // PTY whose slave is bound to this shell.  A Ctrl+C written to that PTY's
+    // master must stop only the program this shell is currently running.
+    void* shell_pty;
+    bool shell_program_running;
 
     // Saved ring-3 state, copied to/from the legacy globals on each switch.
     // The 16 KiB stack is heap-allocated only for tasks that actually run
