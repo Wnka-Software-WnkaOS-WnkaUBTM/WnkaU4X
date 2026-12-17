@@ -9,7 +9,7 @@
   Версия Ядра ![Version](https://img.shields.io/badge/0.02.3v-red)
 
 
-  Лиценизия ![License](https://img.shields.io/badge/MIT-green)
+  Лицензия ![License](https://img.shields.io/badge/MIT-green)
 
 **WnkaU4X** — экспериментальная x86_64 ОС (хобби-проект) с собственным UEFI-загрузчиком и ядром.  
 Версия проекта: **0.02.3v** (pre-pre-alpha). Подробности об изменениях относительно `0.01v` — в [CHANGELOG.md](CHANGELOG.md).
