@@ -79,6 +79,11 @@ struct VectorRequest {
     u32 vector;
 };
 
+static_assert(sizeof(Header) == 16);
+static_assert(sizeof(ReplyHeader) == 24);
+static_assert(sizeof(MmioRequest) == 24);
+static_assert(sizeof(MmioReply) == 16);
+
 // Bring up the backend and its synthetic test device.
 void init();
 

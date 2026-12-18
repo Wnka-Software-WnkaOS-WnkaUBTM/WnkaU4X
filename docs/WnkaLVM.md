@@ -63,21 +63,62 @@ Guest видит синтетический PCI-девайс `574e:4b41` с BAR 
 | `0x08`   | `DATA`    | тестовые данные                    |
 | `0x0c`   | `IRQ_ACK` | сброс IRQ                         |
 
+## Guest на Linux 6.x
+
+В качестве основы выбран **Tiny Core CorePure64 17.1**: это редакция Core
+(только ядро + `core.gz`, без X11), а её `vmlinuz64` содержит
+`6.18.35-tinycore64`. Конфиг ядра собирается с generic x86-64 target
+(`CONFIG_X86_NATIVE_CPU` выключен), а `busybox` и тестовая программа имеют
+ELF note `x86-64-baseline` — без требования v2/v3/AVX. Старый CorePure64 6.4.1
+не подходит: там ядро `3.16.6-tinycore64`.
+
+Guest-сторона пока проверяется отдельно в QEMU:
+
+- `lvm/guest/wnkalvm_proto.h` — общий C-протокол, байт-совместимый с хостовым;
+- `lvm/guest/wnkalvm_guest.c` — модуль ядра Linux 6.x с `/dev/wnkalvm` и
+  драйвером синтетического PCI-устройства `574e:4b41`;
+- `lvm/guest/wnkalvm_guest_test.c` — userspace smoke-тест hello/probe/MMIO/DMA/IRQ;
+- `tools/build-lvm-guest.sh` — сборка модуля и initrd-оверлея поверх CorePure64;
+- `tools/test-lvm-guest.sh` — загрузка guest и проверка протокола.
+
+Сборка скачивает ISO CorePure64 (~25 МБ) и исходник ядра (~152 МБ) в
+`build/lvm-guest`. Если исходник уже распакован, укажите `KERNEL_SRC=/path/to/linux-6.18.35`,
+чтобы не повторять загрузку. Повторные загрузки защищены проверкой архивов и
+блокировкой `build/lvm-guest/.build.lock`, поэтому параллельные `make` не
+портят распаковку.
+
+Из корня проекта доступны цели Makefile:
+
+```sh
+make lvm-guest    # только собрать kernel + initrd-overlay guest
+make run-lvm      # собрать и загрузить guest в интерактивную консоль
+make run-guest    # псевдоним run-lvm
+make test-lvm     # загрузить тот же guest и проверить протокол
+```
+
+В консоли guest после загрузки доступны `/dev/wnkalvm` и
+`/lvm/wnkalvm_guest_test`; выход из QEMU — `Ctrl+A`, затем `X`.
+
+Это **не VT-x-запуск внутри WKernelU4X**: сейчас проверяется guest-половина
+конвейера на настоящем Linux 6.18, чтобы не портить текущую систему.
+
 ## Текущий этап
 
-Реализована **backend-половина** без VT-x guest:
+Реализованы обе половины протокола без VT-x и реального вендорного драйвера:
 
 - `kernel/include/lvm/wnkalvm.h` — протокол;
 - `kernel/src/lvm/wnkalvm.cpp` — synthetic PCI-устройство и обработка сообщений;
 - `lvm info` / `lvm selftest` в WnShellUX;
-- `tools/test-wnkalvm.sh` — boot-тест протокола.
+- `tools/test-wnkalvm.sh` — boot-тест хостового backend;
+- guest-модуль и тесты из раздела выше.
 
 Это позволяет проверять конвейер «MMIO → сообщение → Wnka device/driver»
 без реального железа и без IOMMU.
 
 ## Следующие шаги
 
-1. VT-x/EPT VMM в WKernelU4X и загрузка минимального Linux 6.x guest.
+1. VT-x/EPT VMM в WKernelU4X и загрузка минимального Linux 6.x guest вместо
+   отдельного QEMU-теста.
 2. Guest-шлюз: виртуальный PCI-девайс, MMIO-trap и hypercall-канал.
 3. initramfs guest-а: ядро, встроенный `.ko`, прошивки, `/bin/sh` и `.sh`-инициализация.
 4. Первый простой реальный драйвер (не Intel HD Graphics).

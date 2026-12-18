@@ -47,6 +47,11 @@
   паравиртуальный PCI-девайс, команды `lvm info`/`lvm selftest` и регресс
   `tools/test-wnkalvm.sh`. Архитектура описана в `docs/WnkaLVM.md`; VT-x guest
   и реальные вендорные драйверы — следующие этапы.
+- Добавлена guest-половина WnkaLVM для Linux 6.x: модуль `/dev/wnkalvm`,
+  userspace smoke-тест, сборка на базе CorePure64 17.1 (`6.18.35-tinycore64`)
+  и регресс `tools/test-lvm-guest.sh`. Всё собирается как `x86-64-baseline`.
+  В основной `Makefile` добавлены цели `lvm-guest`, `run-lvm` / `run-guest`
+  (интерактивная консоль) и `test-lvm`.
 
 ## 0.02.3v — стабилизация X11 и загрузки (предыдущий этап)
 

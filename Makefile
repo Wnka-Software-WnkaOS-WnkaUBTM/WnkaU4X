@@ -113,8 +113,17 @@ QEMUFLAGS ?= -cpu qemu64,+rdrand -machine q35 -m 1024 -smp $(SMP) \
              -device ide-hd,drive=datadisk2,bus=ahci0.1 \
 			 -device ich9-usb-ehci1,id=ehci0 \
     		 -device usb-kbd,bus=ehci0.0
+
+# WnkaLVM guest: a real Linux 6.x endpoint that exposes /dev/wnkalvm.
+# `make run-lvm` boots it interactively so the protocol can be poked by hand.
+# Point KERNEL_SRC at an already unpacked 6.18.35 tree to skip the ~152 MB
+# kernel-source download; otherwise tools/build-lvm-guest.sh fetches it.
+LVM_GUEST_WORK ?= $(CURDIR)/build/lvm-guest
+LVM_GUEST_ENV  := LVM_GUEST_WORK=$(LVM_GUEST_WORK) KERNEL_SRC=$(KERNEL_SRC)
+
 .PHONY: all kernel bootloader glibc-v1 user-programs linux-progs wblibc busybox as tcc \
-        guest-bin kmods image run run-headless test-lssfwo test-linux-abi \
+        guest-bin kmods image run run-headless lvm-guest run-lvm run-guest test-lvm \
+        test-lssfwo test-linux-abi \
         test-install test-users test-usb test-ehci test-ehci-hid test-xhci test-xhci-fs test-smp test-highmem print-qemuflags clean
 
 all: image
@@ -261,6 +270,27 @@ run: image
 run-headless: image
 	cp -f $(OVMF_VARS) build/OVMF_VARS.fd
 	$(QEMU) $(QEMUFLAGS) -display none -serial stdio -no-reboot
+
+# Build the Tiny Core 17.1 / Linux 6.18.35 guest with the WnkaLVM module.
+lvm-guest:
+	$(LVM_GUEST_ENV) sh tools/build-lvm-guest.sh
+
+# Interactive LVM guest: the smoke test runs at boot, then drops into a shell
+# where /dev/wnkalvm and /lvm/wnkalvm_guest_test can be inspected by hand.
+# Ctrl+A, X quits QEMU (the serial and monitor share stdio).
+run-lvm: lvm-guest
+	$(QEMU) -machine q35 -cpu qemu64,+rdrand -smp 2 -m 1024 \
+	    -kernel $(LVM_GUEST_WORK)/boot/vmlinuz64 \
+	    -initrd $(LVM_GUEST_WORK)/overlay.cpio.gz \
+	    -append "console=ttyS0,115200 panic=-1" \
+		 -serial mon:stdio -no-reboot
+
+# Backward-friendly alias: `make run-guest` boots the same LVM guest.
+run-guest: run-lvm
+
+# Automated version of run-lvm: boots the same image and checks the log.
+test-lvm:
+	$(LVM_GUEST_ENV) sh tools/test-lvm-guest.sh
 
 print-qemuflags:
 	@printf '%s\n' '$(QEMUFLAGS)'
