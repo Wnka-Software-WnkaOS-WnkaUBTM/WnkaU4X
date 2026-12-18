@@ -1,5 +1,6 @@
 /* Wnka-Software | MIT License | Copyright (c) 2026 Wnka-Software */
 #include "shell/shell.h"
+#include "user/syscall.h"
 #include "arch/arch.h"
 #include "console/console.h"
 #include "core/diskops.h"
@@ -3988,6 +3989,13 @@ void run_attached() {
         for (;;) {
             int input = read_char();
             if (input < 0) {
+                // Closing the terminal window closes the PTY master.  Without
+                // this check the attached shell spins forever on EOF and the
+                // task never disappears, even though the window is gone.
+                if (syscall::attached_shell_pty_eof()) {
+                    log::printf("\n");
+                    return;
+                }
                 asm volatile("hlt" : : : "memory");
                 continue;
             }

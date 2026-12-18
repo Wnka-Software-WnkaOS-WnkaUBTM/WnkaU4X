@@ -59,6 +59,9 @@ ar rcs "$x11_dir/build/libx11_wnka.a" "$x11_dir/build/libx11_wnka.o"
     "$root/linux-progs/pty_echo.c"
 "$cc" -static -O2 -Wall -Wextra -Werror -o "$root/initrd/programs/pty-test" \
     "$root/linux-progs/pty_test.c"
+"$cc" -static -O2 -Wall -Wextra -Werror -o \
+    "$root/initrd/programs/pty-shell-test" \
+    "$root/linux-progs/pty_shell_test.c"
 
 file "$root/initrd/programs/linux-hello" \
      "$root/initrd/programs/procinfo" \
@@ -79,4 +82,5 @@ file "$root/initrd/programs/linux-hello" \
      "$root/initrd/programs/as-check" \
      "$root/initrd/programs/socket-test" \
      "$root/initrd/programs/pty-echo" \
-     "$root/initrd/programs/pty-test"
+     "$root/initrd/programs/pty-test" \
+     "$root/initrd/programs/pty-shell-test"

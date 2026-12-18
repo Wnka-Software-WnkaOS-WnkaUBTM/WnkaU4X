@@ -503,6 +503,11 @@ struct Pty {
     PtyRing to_master;  // data written by the slave, read by the terminal
     PtyRing to_slave;   // keyboard bytes written by the master
     tty::Termios termios;
+    // Line discipline captured before a foreground program runs in the
+    // attached WnShellUX.  Programs such as vi switch the PTY to raw mode and
+    // do not restore it; the shell needs the snapshot to put echo back.
+    tty::Termios saved_termios;
+    int saved_valid;
     tty::Winsize winsize;
 };
 
@@ -524,6 +529,19 @@ void pty_ring_clear(PtyRing* ring) {
     ring->head = 0;
     ring->tail = 0;
     ring->count = 0;
+}
+
+void pty_default_termios(tty::Termios& termios) {
+    termios.c_iflag = TTY_ICRNL | 0x0400; // ICRNL | IXON
+    termios.c_oflag = TTY_OPOST | TTY_ONLCR;
+    termios.c_cflag = 0x00bf;
+    termios.c_lflag =
+        TTY_ISIG | TTY_ICANON | TTY_ECHO | TTY_ECHOE | 0x0020 | 0x8000;
+    termios.c_cc[0] = 0x04; // VEOF
+    termios.c_cc[2] = 0x7f; // VERASE
+    termios.c_cc[3] = 0x15; // VKILL
+    termios.c_ispeed = 38400;
+    termios.c_ospeed = 38400;
 }
 
 void pty_ring_push(PtyRing* ring, u8 value) {
@@ -707,6 +725,15 @@ i64 pty_write_node(vfs::Node* node, const u8* buffer, usize length) {
                        : pty_slave_write(end, buffer, length);
 }
 
+Pty* attached_shell_pty() {
+    task::Task* self = task::current();
+    if (self == nullptr || !self->shell_attached) return nullptr;
+    // SYS_WNKA_SHELL captured this pointer before user::exec() reset the
+    // descriptor table for the foreground program.  Resolving shell_in_fd
+    // here would find the program's fresh console fd instead of the PTY.
+    return static_cast<Pty*>(self->shell_pty);
+}
+
 Pty* kernel_fd_pty(int fd) {
     Descriptor* desc = descriptor(static_cast<u64>(fd));
     if (desc == nullptr || desc->file->node == nullptr) return nullptr;
@@ -717,6 +744,47 @@ Pty* kernel_fd_pty(int fd) {
         return nullptr;
     }
     return reinterpret_cast<PtyEnd*>(node)->pty;
+}
+
+// Captured by user::exec just before a foreground program is entered.
+void pty_snapshot_attached() {
+    Pty* pty = attached_shell_pty();
+    if (pty == nullptr) return;
+    pty->saved_termios = pty->termios;
+    pty->saved_valid = 1;
+}
+
+// A terminal host that closed its master leaves the slave at EOF.  The
+// attached shell must exit instead of spinning on getchar() == -1.
+bool pty_attached_eof() {
+    Pty* pty = attached_shell_pty();
+    if (pty == nullptr) return false;
+    return pty->master_open == 0;
+}
+
+// Restore the shell's line discipline after the foreground program unwinds.
+// BusyBox vi leaves the PTY in raw mode without echo, which made typed commands
+// invisible and left the editor's ~ column/status line on screen.  Only a
+// changed discipline is reset (and the screen cleared), so ordinary programs
+// keep their already printed output visible.
+void pty_restore_attached() {
+    Pty* pty = attached_shell_pty();
+    if (pty == nullptr) return;
+
+    if (pty->saved_valid &&
+        memcmp(&pty->termios, &pty->saved_termios,
+               sizeof(tty::Termios)) == 0) {
+        pty->saved_valid = 0;
+        return;
+    }
+    if (pty->saved_valid) {
+        pty->termios = pty->saved_termios;
+        pty->saved_valid = 0;
+    } else {
+        pty_default_termios(pty->termios);
+    }
+    pty_ring_clear(&pty->to_slave);
+    pty_echo_bytes(pty, "\033[2J\033[H");
 }
 
 i64 pty_ioctl_node(vfs::Node* node, u64 request, u64 arg) {
@@ -835,16 +903,7 @@ u64 pty_open_master(int flags, int* error) {
         pty->slave_ever_opened = 0;
         pty_ring_clear(&pty->to_master);
         pty_ring_clear(&pty->to_slave);
-        pty->termios.c_iflag = TTY_ICRNL | 0x0400; // ICRNL | IXON
-        pty->termios.c_oflag = TTY_OPOST | TTY_ONLCR;
-        pty->termios.c_cflag = 0x00bf;
-        pty->termios.c_lflag =
-            TTY_ISIG | TTY_ICANON | TTY_ECHO | TTY_ECHOE | 0x0020 | 0x8000;
-        pty->termios.c_cc[0] = 0x04; // VEOF
-        pty->termios.c_cc[2] = 0x7f; // VERASE
-        pty->termios.c_cc[3] = 0x15; // VKILL
-        pty->termios.c_ispeed = 38400;
-        pty->termios.c_ospeed = 38400;
+        pty_default_termios(pty->termios);
         pty->winsize.row = 24;
         pty->winsize.col = 80;
         pty->winsize.xpixel = 0;
@@ -2560,6 +2619,13 @@ i64 linux_getdents64(u64 fd, u64 buffer, u64 count) {
 }
 
 } // namespace
+
+// Public entry points used by user::exec around a nested foreground program.
+// The implementation lives with the PTY helpers above so it can reach the
+// private descriptor and ring structures.
+void snapshot_attached_shell_pty() { pty_snapshot_attached(); }
+void restore_attached_shell_pty() { pty_restore_attached(); }
+bool attached_shell_pty_eof() { return pty_attached_eof(); }
 
 i64 kernel_fd_read(int fd, void* buffer, usize length) {
     Descriptor* desc = descriptor(static_cast<u64>(fd));

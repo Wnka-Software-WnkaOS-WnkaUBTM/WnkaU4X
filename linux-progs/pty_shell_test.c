@@ -147,6 +147,10 @@ int main(void) {
         printf("PTY-SHELL-OUTPUT %s\n", log + vi_start);
         return 1;
     }
+    /* The shell emits its own ESC [2J ESC [H before launching vi.  Start the
+     * post-vi clear search after vi's alternate-screen entry so only the
+     * unwind's clear counts. */
+    size_t vi_screen = used;
     if (!send_byte(master, 0x03)) {
         printf("PTY-SHELL-TEST-FAIL write ctrl-c errno=%d\n", errno);
         return 1;
@@ -155,6 +159,30 @@ int main(void) {
                   &used, 6000)) {
         printf("PTY-SHELL-TEST-FAIL ctrl-c did not stop vi\n");
         printf("PTY-SHELL-OUTPUT %s\n", log + vi_start);
+        return 1;
+    }
+    /* vi leaves the PTY in raw mode.  After its Ctrl+C unwind the shell must
+     * restore canonical echo and clear the editor's stale screen; otherwise
+     * typed commands are invisible and the old ~ column stays on screen. */
+    if (!wait_for(master, "\033[2J\033[H", vi_screen, log, sizeof(log),
+                  &used, 4000)) {
+        printf("PTY-SHELL-TEST-FAIL terminal was not cleared after vi\n");
+        printf("PTY-SHELL-OUTPUT %s\n", log + vi_screen);
+        return 1;
+    }
+    printf("PTY-SHELL-TEST-CLEAR-OK\n");
+    if (!send(master, "echo-ok")) {
+        printf("PTY-SHELL-TEST-FAIL write echo marker errno=%d\n", errno);
+        return 1;
+    }
+    if (!wait_for(master, "echo-ok", used, log, sizeof(log), &used, 4000)) {
+        printf("PTY-SHELL-TEST-FAIL input echo missing after vi Ctrl+C\n");
+        printf("PTY-SHELL-OUTPUT %s\n", log + vi_screen);
+        return 1;
+    }
+    printf("PTY-SHELL-TEST-ECHO-OK\n");
+    if (!send_byte(master, 0x15)) { /* VKILL: discard the marker line */
+        printf("PTY-SHELL-TEST-FAIL write kill errno=%d\n", errno);
         return 1;
     }
     if (!send(master, "exit\n")) {

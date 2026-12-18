@@ -27,28 +27,71 @@
  * leave XNextEvent() spinning on a dead connection after Ctrl+C in a PTY. */
 #define MAX_TERMINALS 16
 static pid_t g_terminals[MAX_TERMINALS];
+static int g_terminal_slots[MAX_TERMINALS];
+static int g_slot_used[MAX_TERMINALS];
 
-static void remember_terminal(pid_t pid) {
+/* Reuse the lowest free slot instead of a monotonic counter: otherwise
+ * closing TERMINAL and pressing F2 produced "TERMINAL 2" even though there
+ * was no other terminal, and the title number never went back. */
+static int allocate_terminal_slot(void) {
+    for (int i = 0; i < MAX_TERMINALS; ++i) {
+        if (!g_slot_used[i]) {
+            g_slot_used[i] = 1;
+            return i;
+        }
+    }
+    return -1;
+}
+
+static void remember_terminal(pid_t pid, int slot) {
     for (int i = 0; i < MAX_TERMINALS; ++i) {
         if (g_terminals[i] <= 0) {
             g_terminals[i] = pid;
+            g_terminal_slots[i] = slot;
             return;
         }
     }
+    g_slot_used[slot] = 0;
 }
 
-/* Spawn another terminal.  Each one is offset from the previous so windows
- * cascade instead of covering each other completely. */
-static pid_t spawn_terminal(void) {
-    static int cascade;
-    int slot = cascade++ % 4;
+static void forget_terminal(pid_t pid) {
+    for (int i = 0; i < MAX_TERMINALS; ++i) {
+        if (g_terminals[i] != pid) continue;
+        int slot = g_terminal_slots[i];
+        if (slot >= 0 && slot < MAX_TERMINALS) g_slot_used[slot] = 0;
+        g_terminals[i] = 0;
+        g_terminal_slots[i] = -1;
+        return;
+    }
+}
+
+/* Spawn another terminal.  Its slot decides both the cascade offset and the
+ * title, so a new window never steals the previous one's number. */
+static pid_t spawn_terminal(Display* dpy) {
+    int slot = allocate_terminal_slot();
+    if (slot < 0) {
+        printf("TINYWM-TERM-FAIL slots\n");
+        fflush(stdout);
+        return -1;
+    }
     pid_t child = fork();
+    if (child < 0) {
+        g_slot_used[slot] = 0;
+        printf("TINYWM-TERM-FAIL fork\n");
+        fflush(stdout);
+        return -1;
+    }
     if (child == 0) {
+        /* The fork inherits the WM's X socket.  Keeping it open in the new
+         * terminal makes the server deliver every other root-key grab (F2)
+         * to this process instead of the WM, so only every second F2 opens
+         * a window.  Drop our copy before exec; the parent keeps its own. */
+        close(XConnectionNumber(dpy));
         char xbuf[16];
         char ybuf[16];
         char title[32];
-        snprintf(xbuf, sizeof(xbuf), "%d", 620 - 40 * slot);
-        snprintf(ybuf, sizeof(ybuf), "%d", 380 - 40 * slot);
+        snprintf(xbuf, sizeof(xbuf), "%d", 620 - 60 * slot);
+        snprintf(ybuf, sizeof(ybuf), "%d", 380 - 48 * slot);
         if (slot == 0) snprintf(title, sizeof(title), "TERMINAL");
         else snprintf(title, sizeof(title), "TERMINAL %d", slot + 1);
         setenv("WNKA_TERM_X", xbuf, 1);
@@ -60,7 +103,7 @@ static pid_t spawn_terminal(void) {
         fflush(stdout);
         _exit(127);
     }
-    if (child > 0) remember_terminal(child);
+    if (child > 0) remember_terminal(child, slot);
     return child;
 }
 
@@ -76,11 +119,11 @@ int main(void) {
     KeyCode f12 = XKeysymToKeycode(dpy, XStringToKeysym("F12"));
     KeyCode key_r = XKeysymToKeycode(dpy, XStringToKeysym("r"));
 
-    XGrabKey(dpy, f1, AnyModifier, root, True, GrabModeAsync,
+    XGrabKey(dpy, f1, AnyModifier, root, False, GrabModeAsync,
              GrabModeAsync);
-    XGrabKey(dpy, f2, AnyModifier, root, True, GrabModeAsync,
+    XGrabKey(dpy, f2, AnyModifier, root, False, GrabModeAsync,
              GrabModeAsync);
-    XGrabKey(dpy, f12, AnyModifier, root, True, GrabModeAsync,
+    XGrabKey(dpy, f12, AnyModifier, root, False, GrabModeAsync,
              GrabModeAsync);
     XGrabKey(dpy, key_r, ControlMask, root, True, GrabModeAsync,
              GrabModeAsync);
@@ -98,7 +141,7 @@ int main(void) {
 
     /* Start a terminal so the desktop is not empty.  The child becomes an
      * ordinary second X11 client; the parent keeps running as the WM. */
-    pid_t terminal = spawn_terminal();
+    pid_t terminal = spawn_terminal(dpy);
     if (terminal > 0) {
         printf("TINYWM-SPAWN terminal pid=%d\n", (int)terminal);
         fflush(stdout);
@@ -121,9 +164,9 @@ int main(void) {
                 printf("TINYWM-CHILD-EXIT pid=%d status=%d\n", (int)reaped,
                        child_status);
                 fflush(stdout);
-                g_terminals[i] = 0;
+                forget_terminal(pid);
             } else if (reaped < 0 && errno == ECHILD) {
-                g_terminals[i] = 0;
+                forget_terminal(pid);
             }
         }
         /* XNextEvent returns non-zero when the server closed the connection.
@@ -141,7 +184,7 @@ int main(void) {
                 return 0;
             }
             if (ev.xkey.keycode == f2) {
-                pid_t spawned = spawn_terminal();
+                pid_t spawned = spawn_terminal(dpy);
                 if (spawned > 0) {
                     printf("TINYWM-SPAWN terminal pid=%d\n", (int)spawned);
                     fflush(stdout);

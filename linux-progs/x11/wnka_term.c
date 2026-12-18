@@ -566,9 +566,13 @@ static int open_pty(char *slave_path, size_t capacity) {
     return master;
 }
 
-static pid_t spawn_shell(const char *slave_path, int master) {
+static pid_t spawn_shell(Display *dpy, const char *slave_path, int master) {
     pid_t child = fork();
     if (child != 0) return child;
+    /* The in-kernel shell never reads X events.  Holding a duplicate of the
+     * terminal's X socket here keeps the server from seeing EOF when the
+     * window closes, leaving a zombie terminal behind. */
+    close(XConnectionNumber(dpy));
     close(master);
     int slave = open(slave_path, O_RDWR);
     if (slave < 0) _exit(126);
@@ -633,7 +637,7 @@ int main(void) {
         printf("WNKA-TERM-FAIL pty errno=%d\n", errno);
         return 1;
     }
-    pid_t child = spawn_shell(slave_path, master);
+    pid_t child = spawn_shell(dpy, slave_path, master);
     if (child < 0) {
         printf("WNKA-TERM-FAIL fork errno=%d\n", errno);
         return 1;

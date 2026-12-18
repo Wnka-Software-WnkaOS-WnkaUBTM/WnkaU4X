@@ -115,6 +115,17 @@ extern volatile unsigned g_shell_bridge_count;
 i64 kernel_fd_read(int fd, void* buffer, usize length);
 i64 kernel_fd_write(int fd, const void* buffer, usize length);
 
+// Around a program launched from the attached WnShellUX: remember its PTY
+// line discipline, then restore it after exit (normal or Ctrl+C) and clear
+// the screen only if the program changed it.  Raw-mode programs such as vi
+// otherwise leave the terminal without input echo and with stale editor text.
+void snapshot_attached_shell_pty();
+void restore_attached_shell_pty();
+
+// True once the terminal host has closed the PTY master, so the attached
+// shell must leave its input loop instead of spinning on end-of-file.
+bool attached_shell_pty_eof();
+
 // open() flags.
 constexpr int O_RDONLY    = 0;
 constexpr int O_WRONLY    = 1;

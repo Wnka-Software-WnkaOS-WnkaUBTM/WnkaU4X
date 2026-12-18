@@ -762,6 +762,7 @@ bool exec(const char* command_line, int& exit_status) {
     // host or the window manager.
     if (self != nullptr && self->shell_attached) {
         self->shell_program_running = true;
+        syscall::snapshot_attached_shell_pty();
     }
 
     const u64 status = user_enter(image.entry, stack,
@@ -770,6 +771,10 @@ bool exec(const char* command_line, int& exit_status) {
 
     if (self != nullptr && self->shell_attached) {
         self->shell_program_running = false;
+        // Every unwind path reaches here, including Ctrl+C (-130).  A raw-mode
+        // program must not leave WnShellUX without echo or with vi's old
+        // screen still drawn behind the prompt.
+        syscall::restore_attached_shell_pty();
     }
     g_running = false;
     if (nested_stack != nullptr && self != nullptr) {

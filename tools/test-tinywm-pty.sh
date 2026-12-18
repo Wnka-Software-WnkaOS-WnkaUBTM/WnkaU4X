@@ -70,6 +70,20 @@ cp -f "$vars" "$vars_copy"
     printf '\001c'
     sleep 4
 
+    # Repeated F2 must open every window, not only every second one.  A fork
+    # that kept the WM's X socket made the server deliver alternating root
+    # grabs to the already-open terminal instead of the window manager.
+    i=0
+    while [ "$i" -lt 3 ]; do
+        i=$((i + 1))
+        printf '\001c'
+        sleep 1
+        printf 'sendkey f2\n'
+        sleep 1
+        printf '\001c'
+        sleep 4
+    done
+
     printf '\001c'
     sleep 1
     printf 'sendkey f12\n'
@@ -107,10 +121,19 @@ reject() {
 check 'TINYWM-READY' 'TinyWM started'
 check 'WNKA-TERM-WINDOW' 'the first PTY terminal mapped a window'
 spawns=$(count 'TINYWM-SPAWN terminal')
-if [ "${spawns:-0}" -ge 2 ]; then
-    printf 'PASS  F2 opened an additional terminal (%s spawns)\n' "$spawns"
+if [ "${spawns:-0}" -ge 6 ]; then
+    printf 'PASS  F2 opened additional terminals (%s spawns)\n' "$spawns"
 else
-    printf 'FAIL  F2 did not open an additional terminal (%s spawns)\n' "$spawns"
+    printf 'FAIL  F2 did not open additional terminals (%s spawns)\n' "$spawns"
+    fail=1
+fi
+titles=$(grep -a 'WNKA-TERM-WINDOW' "$log" | sed -n 's/.*title=//p' |
+         tr -d '\r' | tr '\n' ' ')
+expected='TERMINAL TERMINAL 2 TERMINAL 3 TERMINAL 4 TERMINAL 5 TERMINAL 6 '
+if [ "$titles" = "$expected" ]; then
+    printf 'PASS  every F2 created a new titled window\n'
+else
+    printf 'FAIL  terminal titles skipped or replaced a window: %s\n' "$titles"
     fail=1
 fi
 reject 'TINYWM-SERVER-GONE' 'TinyWM did not spin on a dead X connection'
