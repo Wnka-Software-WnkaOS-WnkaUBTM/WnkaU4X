@@ -1,6 +1,7 @@
 /* Wnka-Software | MIT License | Copyright (c) 2026 Wnka-Software */
 #include "shell/shell.h"
 #include "lvm/wnkalvm.h"
+#include "vmm/vmx.h"
 #include "user/syscall.h"
 #include "arch/arch.h"
 #include "console/console.h"
@@ -1289,6 +1290,29 @@ void command_lvm(char* args) {
         return;
     }
     log::printf("usage: lvm info|selftest\n");
+    set_status(1);
+}
+
+void command_vmm(char* args) {
+    char* sub = skip_spaces(args);
+    if (strcmp(sub, "info") == 0 || *sub == '\0') {
+        log::printf("WnkaVMM intel-vmx=%s\n",
+                    vmm::available() ? "available" : "unavailable");
+        return;
+    }
+    if (strcmp(sub, "selftest") == 0) {
+        interrupts_disable();
+        const bool ok = vmm::selftest();
+        interrupts_enable();
+        if (ok) {
+            log::printf("WNKA-VMX SELFTEST PASS\n");
+        } else {
+            log::printf("WNKA-VMX SELFTEST FAIL\n");
+            set_status(1);
+        }
+        return;
+    }
+    log::printf("usage: vmm info|selftest\n");
     set_status(1);
 }
 
@@ -3593,6 +3617,7 @@ const Command g_commands[] = {
     {"pci", command_pci},
     {"devices", command_devices},
     {"lvm", command_lvm},
+    {"vmm", command_vmm},
     {"disk", command_disk},
     {"root", command_root},
     {"mkfs", command_mkfs},

@@ -1,0 +1,518 @@
+/* Wnka-Software | MIT License | Copyright (c) 2026 Wnka-Software */
+/* Minimal Intel VMX substrate for WnkaLVM.
+ *
+ * This is the first step towards running a Linux guest inside WKernelU4X:
+ * enable VMX, set up a VMCS with 4-level guest paging, launch a tiny 64-bit
+ * guest and verify that its VMCALL exits to the host.  No Linux image is
+ * loaded yet; the guest payload below is a few instructions that prove the
+ * VMX transition works. */
+#include "vmm/vmx.h"
+
+#include "core/log.h"
+#include "core/string.h"
+#include "core/types.h"
+#include "mm/mm.h"
+
+namespace vmm {
+namespace {
+
+constexpr u64 PAGE_SIZE = 4096;
+constexpr u64 GUEST_MAGIC = 0x574e4b41ull; // "WNKA" in guest RAX
+
+constexpr u32 MSR_FEATURE_CONTROL = 0x003a;
+constexpr u32 MSR_VMX_BASIC = 0x0480;
+constexpr u32 MSR_VMX_PINBASED = 0x0481;
+constexpr u32 MSR_VMX_PROCBASED = 0x0482;
+constexpr u32 MSR_VMX_EXIT = 0x0483;
+constexpr u32 MSR_VMX_ENTRY = 0x0484;
+constexpr u32 MSR_VMX_CR0_FIXED0 = 0x0486;
+constexpr u32 MSR_VMX_CR0_FIXED1 = 0x0487;
+constexpr u32 MSR_VMX_CR4_FIXED0 = 0x0488;
+constexpr u32 MSR_VMX_CR4_FIXED1 = 0x0489;
+constexpr u32 MSR_EFER = 0xc0000080;
+constexpr u32 MSR_FS_BASE = 0xc0000100;
+constexpr u32 MSR_GS_BASE = 0xc0000101;
+constexpr u32 MSR_SYSENTER_CS = 0x0000174;
+constexpr u32 MSR_SYSENTER_ESP = 0x0000175;
+constexpr u32 MSR_SYSENTER_EIP = 0x0000176;
+
+// VMCS field encodings (Intel SDM appendix B).
+constexpr u64 F_GUEST_ES_SELECTOR = 0x00000800;
+constexpr u64 F_GUEST_CS_SELECTOR = 0x00000802;
+constexpr u64 F_GUEST_SS_SELECTOR = 0x00000804;
+constexpr u64 F_GUEST_DS_SELECTOR = 0x00000806;
+constexpr u64 F_GUEST_FS_SELECTOR = 0x00000808;
+constexpr u64 F_GUEST_GS_SELECTOR = 0x0000080a;
+constexpr u64 F_GUEST_LDTR_SELECTOR = 0x0000080c;
+constexpr u64 F_GUEST_TR_SELECTOR = 0x0000080e;
+constexpr u64 F_HOST_ES_SELECTOR = 0x00000c00;
+constexpr u64 F_HOST_CS_SELECTOR = 0x00000c02;
+constexpr u64 F_HOST_SS_SELECTOR = 0x00000c04;
+constexpr u64 F_HOST_DS_SELECTOR = 0x00000c06;
+constexpr u64 F_HOST_FS_SELECTOR = 0x00000c08;
+constexpr u64 F_HOST_GS_SELECTOR = 0x00000c0a;
+constexpr u64 F_HOST_TR_SELECTOR = 0x00000c0c;
+constexpr u64 F_GUEST_LINK_POINTER = 0x00002800;
+constexpr u64 F_GUEST_IA32_EFER = 0x00002806;
+constexpr u64 F_HOST_IA32_EFER = 0x00002c02;
+constexpr u64 F_PIN_BASED = 0x00004000;
+constexpr u64 F_PROC_BASED = 0x00004002;
+constexpr u64 F_EXCEPTION_BITMAP = 0x00004004;
+constexpr u64 F_VM_EXIT_CONTROLS = 0x0000400c;
+constexpr u64 F_VM_ENTRY_CONTROLS = 0x00004012;
+constexpr u64 F_VM_INSTRUCTION_ERROR = 0x00004400;
+constexpr u64 F_VM_EXIT_REASON = 0x00004402;
+constexpr u64 F_GUEST_ES_LIMIT = 0x00004800;
+constexpr u64 F_GUEST_CS_LIMIT = 0x00004802;
+constexpr u64 F_GUEST_SS_LIMIT = 0x00004804;
+constexpr u64 F_GUEST_DS_LIMIT = 0x00004806;
+constexpr u64 F_GUEST_FS_LIMIT = 0x00004808;
+constexpr u64 F_GUEST_GS_LIMIT = 0x0000480a;
+constexpr u64 F_GUEST_LDTR_LIMIT = 0x0000480c;
+constexpr u64 F_GUEST_TR_LIMIT = 0x0000480e;
+constexpr u64 F_GUEST_GDTR_LIMIT = 0x00004810;
+constexpr u64 F_GUEST_IDTR_LIMIT = 0x00004812;
+constexpr u64 F_GUEST_ES_AR = 0x00004814;
+constexpr u64 F_GUEST_CS_AR = 0x00004816;
+constexpr u64 F_GUEST_SS_AR = 0x00004818;
+constexpr u64 F_GUEST_DS_AR = 0x0000481a;
+constexpr u64 F_GUEST_FS_AR = 0x0000481c;
+constexpr u64 F_GUEST_GS_AR = 0x0000481e;
+constexpr u64 F_GUEST_LDTR_AR = 0x00004820;
+constexpr u64 F_GUEST_TR_AR = 0x00004822;
+constexpr u64 F_CR0_GUEST_HOST_MASK = 0x00006000;
+constexpr u64 F_CR4_GUEST_HOST_MASK = 0x00006002;
+constexpr u64 F_CR0_READ_SHADOW = 0x00006004;
+constexpr u64 F_CR4_READ_SHADOW = 0x00006006;
+constexpr u64 F_GUEST_CR0 = 0x00006800;
+constexpr u64 F_GUEST_CR3 = 0x00006802;
+constexpr u64 F_GUEST_CR4 = 0x00006804;
+constexpr u64 F_GUEST_ES_BASE = 0x00006806;
+constexpr u64 F_GUEST_CS_BASE = 0x00006808;
+constexpr u64 F_GUEST_SS_BASE = 0x0000680a;
+constexpr u64 F_GUEST_DS_BASE = 0x0000680c;
+constexpr u64 F_GUEST_FS_BASE = 0x0000680e;
+constexpr u64 F_GUEST_GS_BASE = 0x00006810;
+constexpr u64 F_GUEST_LDTR_BASE = 0x00006812;
+constexpr u64 F_GUEST_TR_BASE = 0x00006814;
+constexpr u64 F_GUEST_GDTR_BASE = 0x00006816;
+constexpr u64 F_GUEST_IDTR_BASE = 0x00006818;
+constexpr u64 F_GUEST_RSP = 0x0000681c;
+constexpr u64 F_GUEST_RIP = 0x0000681e;
+constexpr u64 F_GUEST_RFLAGS = 0x00006820;
+constexpr u64 F_HOST_CR0 = 0x00006c00;
+constexpr u64 F_HOST_CR3 = 0x00006c02;
+constexpr u64 F_HOST_CR4 = 0x00006c04;
+constexpr u64 F_HOST_FS_BASE = 0x00006c06;
+constexpr u64 F_HOST_GS_BASE = 0x00006c08;
+constexpr u64 F_HOST_TR_BASE = 0x00006c0a;
+constexpr u64 F_HOST_GDTR_BASE = 0x00006c0c;
+constexpr u64 F_HOST_IDTR_BASE = 0x00006c0e;
+constexpr u64 F_HOST_SYSENTER_CS = 0x00004c00;
+constexpr u64 F_HOST_SYSENTER_ESP = 0x00006c10;
+constexpr u64 F_HOST_SYSENTER_EIP = 0x00006c12;
+
+constexpr u32 EXIT_REASON_VMCALL = 18;
+
+struct CpuidRegs {
+    u32 eax;
+    u32 ebx;
+    u32 ecx;
+    u32 edx;
+};
+
+CpuidRegs cpuid(u32 leaf, u32 subleaf = 0) {
+    CpuidRegs r;
+    asm volatile("cpuid"
+                 : "=a"(r.eax), "=b"(r.ebx), "=c"(r.ecx), "=d"(r.edx)
+                 : "a"(leaf), "c"(subleaf));
+    return r;
+}
+
+u64 rdmsr(u32 msr) {
+    u32 lo = 0;
+    u32 hi = 0;
+    asm volatile("rdmsr" : "=a"(lo), "=d"(hi) : "c"(msr));
+    return (static_cast<u64>(hi) << 32) | lo;
+}
+
+void wrmsr(u32 msr, u64 value) {
+    asm volatile("wrmsr" ::"c"(msr), "a"(static_cast<u32>(value)),
+                 "d"(static_cast<u32>(value >> 32)));
+}
+
+u64 read_cr0() {
+    u64 value;
+    asm volatile("mov %%cr0, %0" : "=r"(value));
+    return value;
+}
+
+u64 read_cr3() {
+    u64 value;
+    asm volatile("mov %%cr3, %0" : "=r"(value));
+    return value;
+}
+
+u64 read_cr4() {
+    u64 value;
+    asm volatile("mov %%cr4, %0" : "=r"(value));
+    return value;
+}
+
+void write_cr4(u64 value) {
+    asm volatile("mov %0, %%cr4" ::"r"(value) : "memory");
+}
+
+void vmxon(u64 physical) {
+    asm volatile("vmxon %0" ::"m"(physical) : "cc", "memory");
+}
+
+void vmxoff() {
+    asm volatile("vmxoff" ::: "cc", "memory");
+}
+
+void vmxclear(u64 physical) {
+    asm volatile("vmclear %0" ::"m"(physical) : "cc", "memory");
+}
+
+void vmptrld(u64 physical) {
+    asm volatile("vmptrld %0" ::"m"(physical) : "cc", "memory");
+}
+
+u64 vmread(u64 field) {
+    u64 value = 0;
+    asm volatile("vmread %1, %0" : "=rm"(value) : "r"(field) : "cc");
+    return value;
+}
+
+void vmwrite(u64 field, u64 value) {
+    asm volatile("vmwrite %0, %1" ::"r"(value), "r"(field) : "cc");
+}
+
+// Pick a value for a legacy "allowed settings" VMX control MSR.  The low
+// half contains bits that are always on; the high half is the mask of bits
+// that may be set.  `required` bits must be permitted by that mask.
+bool choose_control(u32 msr, u64 required, u64* out) {
+    const u64 cap = rdmsr(msr);
+    const u64 forced_one = cap & 0xffffffffull;
+    const u64 allowed_mask = (cap >> 32) & 0xffffffffull;
+    if ((required & ~allowed_mask) != 0) return false;
+    *out = forced_one | required;
+    return true;
+}
+
+struct VmxState {
+    u64 vmxon_page;
+    u64 vmcs_page;
+    bool enabled;
+    bool current;
+    bool owned;
+};
+
+VmxState g_state;
+
+// Fill a 4 KiB mapping at `level` (0 = PML4 ... 3 = PT) of a page table
+// rooted at `root`.  Both the page tables and their contents are below 4 GiB
+// and identity-mapped, so the physical address can be used as a pointer.
+void map_4k(u64 root, u64 virtual_page, u64 physical_page, u64 flags) {
+    u64* table = reinterpret_cast<u64*>(root);
+    constexpr u64 ADDR_MASK = 0x000ffffffffff000ull;
+
+    for (int level = 0; level < 3; ++level) {
+        const u64 index = (virtual_page >> (39 - level * 9)) & 0x1ff;
+        if ((table[index] & 1) == 0) {
+            const u64 next = phys::alloc_page();
+            if (next == 0) return;
+            memset(reinterpret_cast<void*>(next), 0, PAGE_SIZE);
+            table[index] = next | 7;
+        }
+        table = reinterpret_cast<u64*>(table[index] & ADDR_MASK);
+    }
+    const u64 index = (virtual_page >> 12) & 0x1ff;
+    table[index] = (physical_page & ADDR_MASK) | flags;
+}
+
+void set_guest_segment(u64 selector_field, u64 base_field, u64 limit_field,
+                       u64 ar_field, u16 selector, u64 base, u32 limit,
+                       u32 access) {
+    vmwrite(selector_field, selector);
+    vmwrite(base_field, base);
+    vmwrite(limit_field, limit);
+    vmwrite(ar_field, access);
+}
+
+struct TableDescriptor {
+    u16 limit;
+    u64 base;
+} __attribute__((packed));
+
+u64 host_tr_base() {
+    TableDescriptor gdtr;
+    u16 selector = 0;
+    asm volatile("sgdt %0" : "=m"(gdtr));
+    asm volatile("str %0" : "=m"(selector));
+    const u64* descriptor =
+        reinterpret_cast<const u64*>(gdtr.base + (selector & ~7u));
+    const u64 low = descriptor[0];
+    const u64 high = descriptor[1];
+    return ((low >> 16) & 0xffffffull) | ((low >> 56) << 24) |
+           ((high & 0xffffffffull) << 32);
+}
+
+// Launch the guest once.  On VM exit the processor loads HOST_RSP and HOST_RIP
+// from the VMCS, so both are programmed from inside this asm block.  All GPRs
+// are listed as clobbers because VMX does not save/restore them.
+void launch(u64 initial_rax, u64* rax_out, u64* flags_out) {
+    u64 rax_result = 0;
+    u64 flags = 0;
+    asm volatile(
+        "pushq %%rbp\n\t"
+        "movq %%rsp, %%rax\n\t"
+        "movq $0x6c14, %%rcx\n\t" // VMCS_HOST_RSP
+        "vmwrite %%rax, %%rcx\n\t"
+        "leaq 1f(%%rip), %%rax\n\t"
+        "movq $0x6c16, %%rcx\n\t" // VMCS_HOST_RIP
+        "vmwrite %%rax, %%rcx\n\t"
+        "movq %2, %%rax\n\t"
+        "vmlaunch\n\t"
+        "1: pushfq\n\t"
+        "popq %1\n\t"
+        "movq %%rax, %0\n\t"
+        "popq %%rbp\n\t"
+        : "=m"(rax_result), "=m"(flags)
+        : "m"(initial_rax)
+        : "cc", "memory", "rax", "rbx", "rcx", "rdx", "rsi", "rdi",
+          "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15");
+    *rax_out = rax_result;
+    *flags_out = flags;
+}
+
+bool setup_vmcs(u64 guest_root, u64 code_page, u64 stack_page) {
+    u64 pin_based = 0;
+    u64 proc_based = 0;
+    u64 exit_controls = 0;
+    u64 entry_controls = 0;
+
+    // This first guest uses CR3 paging, so no secondary controls/EPT are
+    // needed.  A 64-bit host still requires VM_EXIT_HOST_ADDR_SPACE_SIZE.
+    if (!choose_control(MSR_VMX_PINBASED, 0, &pin_based)) return false;
+    if (!choose_control(MSR_VMX_PROCBASED, 0, &proc_based)) return false;
+    const u64 exit_required = (1ull << 9) | (1ull << 20) | (1ull << 21);
+    if (!choose_control(MSR_VMX_EXIT, exit_required, &exit_controls)) return false;
+    const u64 entry_required = (1ull << 9) | (1ull << 15);
+    if (!choose_control(MSR_VMX_ENTRY, entry_required, &entry_controls)) return false;
+
+    vmwrite(F_PIN_BASED, pin_based);
+    vmwrite(F_PROC_BASED, proc_based);
+    vmwrite(F_VM_EXIT_CONTROLS, exit_controls);
+    vmwrite(F_VM_ENTRY_CONTROLS, entry_controls);
+    vmwrite(F_EXCEPTION_BITMAP, 0);
+    vmwrite(F_GUEST_LINK_POINTER, ~0ull);
+    vmwrite(F_CR0_GUEST_HOST_MASK, 0);
+    vmwrite(F_CR4_GUEST_HOST_MASK, 0);
+
+    const u64 cr0_fixed0 = rdmsr(MSR_VMX_CR0_FIXED0);
+    const u64 cr0_fixed1 = rdmsr(MSR_VMX_CR0_FIXED1);
+    const u64 cr4_fixed0 = rdmsr(MSR_VMX_CR4_FIXED0);
+    const u64 cr4_fixed1 = rdmsr(MSR_VMX_CR4_FIXED1);
+    // CR0/CR4 fixed0 MSRs force PE, PG and VMXE; a 64-bit guest additionally
+    // needs PAE and EFER.LME/LMA (loaded via the IA-32e entry controls).
+    const u64 guest_cr0 =
+        (read_cr0() | cr0_fixed0 | 0x27ull) & cr0_fixed1;
+    const u64 guest_cr4 = (read_cr4() | cr4_fixed0) & cr4_fixed1;
+    vmwrite(F_GUEST_CR0, guest_cr0);
+    vmwrite(F_CR0_READ_SHADOW, guest_cr0);
+    vmwrite(F_GUEST_CR4, guest_cr4);
+    vmwrite(F_CR4_READ_SHADOW, guest_cr4);
+    vmwrite(F_GUEST_CR3, guest_root);
+    // A 64-bit guest needs EFER.LME/LMA and the IA-32e entry controls.
+    vmwrite(F_GUEST_IA32_EFER, rdmsr(MSR_EFER));
+
+    set_guest_segment(F_GUEST_CS_SELECTOR, F_GUEST_CS_BASE, F_GUEST_CS_LIMIT,
+                      F_GUEST_CS_AR, 0x08, 0, 0xffffffff, 0xa09b);
+    set_guest_segment(F_GUEST_DS_SELECTOR, F_GUEST_DS_BASE, F_GUEST_DS_LIMIT,
+                      F_GUEST_DS_AR, 0x10, 0, 0xffffffff, 0xc093);
+    set_guest_segment(F_GUEST_ES_SELECTOR, F_GUEST_ES_BASE, F_GUEST_ES_LIMIT,
+                      F_GUEST_ES_AR, 0x10, 0, 0xffffffff, 0xc093);
+    set_guest_segment(F_GUEST_SS_SELECTOR, F_GUEST_SS_BASE, F_GUEST_SS_LIMIT,
+                      F_GUEST_SS_AR, 0x10, 0, 0xffffffff, 0xc093);
+    set_guest_segment(F_GUEST_FS_SELECTOR, F_GUEST_FS_BASE, F_GUEST_FS_LIMIT,
+                      F_GUEST_FS_AR, 0x10, 0, 0xffffffff, 0xc093);
+    set_guest_segment(F_GUEST_GS_SELECTOR, F_GUEST_GS_BASE, F_GUEST_GS_LIMIT,
+                      F_GUEST_GS_AR, 0x10, 0, 0xffffffff, 0xc093);
+    set_guest_segment(F_GUEST_TR_SELECTOR, F_GUEST_TR_BASE, F_GUEST_TR_LIMIT,
+                      F_GUEST_TR_AR, 0x18, 0, 0xff, 0x008b); // 32-bit busy TSS
+    vmwrite(F_GUEST_LDTR_SELECTOR, 0);
+    vmwrite(F_GUEST_LDTR_BASE, 0);
+    vmwrite(F_GUEST_LDTR_LIMIT, 0);
+    vmwrite(0x00004820, 0x10000); // GUEST_LDTR_AR: unusable
+    vmwrite(F_GUEST_GDTR_BASE, 0);
+    vmwrite(F_GUEST_GDTR_LIMIT, 0xffff);
+    vmwrite(F_GUEST_IDTR_BASE, 0);
+    vmwrite(F_GUEST_IDTR_LIMIT, 0xffff);
+
+    vmwrite(F_GUEST_RIP, code_page);
+    vmwrite(F_GUEST_RSP, stack_page + PAGE_SIZE);
+    vmwrite(F_GUEST_RFLAGS, 0x0002);
+
+    // Host state, restored by every VM exit.  HOST_RSP/HOST_RIP are written
+    // by launch() because they depend on the call site.
+    vmwrite(F_HOST_CR0, read_cr0());
+    vmwrite(F_HOST_CR3, read_cr3());
+    vmwrite(F_HOST_CR4, read_cr4());
+    vmwrite(F_HOST_IA32_EFER, rdmsr(MSR_EFER));
+    TableDescriptor gdtr;
+    TableDescriptor idtr;
+    asm volatile("sgdt %0" : "=m"(gdtr));
+    asm volatile("sidt %0" : "=m"(idtr));
+    vmwrite(F_HOST_GDTR_BASE, gdtr.base);
+    vmwrite(F_HOST_IDTR_BASE, idtr.base);
+    vmwrite(F_HOST_FS_BASE, rdmsr(MSR_FS_BASE));
+    vmwrite(F_HOST_GS_BASE, rdmsr(MSR_GS_BASE));
+    vmwrite(F_HOST_TR_BASE, host_tr_base());
+    vmwrite(F_HOST_SYSENTER_CS, rdmsr(MSR_SYSENTER_CS));
+    vmwrite(F_HOST_SYSENTER_ESP, rdmsr(MSR_SYSENTER_ESP));
+    vmwrite(F_HOST_SYSENTER_EIP, rdmsr(MSR_SYSENTER_EIP));
+
+    u16 cs = 0;
+    u16 ds = 0;
+    u16 ss = 0;
+    u16 fs = 0;
+    u16 gs = 0;
+    u16 tr = 0;
+    asm volatile("mov %%cs, %0" : "=m"(cs));
+    asm volatile("mov %%ds, %0" : "=m"(ds));
+    asm volatile("mov %%ss, %0" : "=m"(ss));
+    asm volatile("mov %%fs, %0" : "=m"(fs));
+    asm volatile("mov %%gs, %0" : "=m"(gs));
+    asm volatile("str %0" : "=m"(tr));
+    vmwrite(F_HOST_CS_SELECTOR, cs & ~3ull);
+    vmwrite(F_HOST_DS_SELECTOR, ds & ~3ull);
+    vmwrite(F_HOST_ES_SELECTOR, ds & ~3ull);
+    vmwrite(F_HOST_SS_SELECTOR, ss & ~3ull);
+    vmwrite(F_HOST_FS_SELECTOR, fs & ~3ull);
+    vmwrite(F_HOST_GS_SELECTOR, gs & ~3ull);
+    vmwrite(F_HOST_TR_SELECTOR, tr & ~3ull);
+    return true;
+}
+
+} // namespace
+
+bool available() {
+    const CpuidRegs leaf1 = cpuid(1);
+    return (leaf1.ecx & (1u << 5)) != 0;
+}
+
+bool init() {
+    if (g_state.current) return true;
+    if (!available()) {
+        log::printf("[vmx] CPU does not advertise VMX\n");
+        return false;
+    }
+
+    const u64 feature = rdmsr(MSR_FEATURE_CONTROL);
+    if ((feature & 1) == 0) {
+        wrmsr(MSR_FEATURE_CONTROL, feature | 1 | (1ull << 2));
+    } else if ((feature & (1ull << 2)) == 0) {
+        log::printf("[vmx] IA32_FEATURE_CONTROL disables VMX\n");
+        return false;
+    }
+
+    g_state.vmxon_page = phys::alloc_page();
+    g_state.vmcs_page = phys::alloc_page();
+    if (g_state.vmxon_page == 0 || g_state.vmcs_page == 0) {
+        log::printf("[vmx] cannot allocate VMXON/VMCS pages\n");
+        return false;
+    }
+    memset(reinterpret_cast<void*>(g_state.vmxon_page), 0, PAGE_SIZE);
+    memset(reinterpret_cast<void*>(g_state.vmcs_page), 0, PAGE_SIZE);
+    const u32 revision = static_cast<u32>(rdmsr(MSR_VMX_BASIC) & 0xffffffffull);
+    *reinterpret_cast<u32*>(g_state.vmxon_page) = revision;
+    *reinterpret_cast<u32*>(g_state.vmcs_page) = revision;
+
+    const u64 host_cr4 = read_cr4();
+    write_cr4(host_cr4 | (1ull << 13)); // CR4.VMXE (bit 13, not SMXE bit 14)
+    vmxon(g_state.vmxon_page);
+    if ((read_cr4() & (1ull << 13)) == 0) {
+        log::printf("[vmx] VMXON failed\n");
+        return false;
+    }
+
+    vmxclear(g_state.vmcs_page);
+    vmptrld(g_state.vmcs_page);
+    g_state.enabled = true;
+    g_state.current = true;
+    g_state.owned = true;
+    log::printf("[vmx] VMXON ok, VMCS loaded (rev %u)\n", revision);
+    return true;
+}
+
+bool selftest() {
+    if (!init()) return false;
+
+    static const u8 guest_code[] = {
+        0xb8, 0x41, 0x4b, 0x4e, 0x57, // mov eax, 0x574e4b41
+        0x0f, 0x01, 0xc1,             // vmcall
+        0xf4,                         // hlt
+    };
+
+    const u64 code_page = phys::alloc_page();
+    const u64 stack_page = phys::alloc_page();
+    const u64 guest_pml4 = phys::alloc_page();
+    const u64 guest_pdpt = phys::alloc_page();
+    const u64 guest_pd = phys::alloc_page();
+    if (code_page == 0 || stack_page == 0 || guest_pml4 == 0 ||
+        guest_pdpt == 0 || guest_pd == 0) {
+        log::printf("[vmx] cannot allocate guest pages\n");
+        shutdown();
+        return false;
+    }
+    memset(reinterpret_cast<void*>(guest_pml4), 0, PAGE_SIZE);
+    memset(reinterpret_cast<void*>(guest_pdpt), 0, PAGE_SIZE);
+    memset(reinterpret_cast<void*>(guest_pd), 0, PAGE_SIZE);
+    reinterpret_cast<u64*>(guest_pml4)[0] = guest_pdpt | 7;
+    reinterpret_cast<u64*>(guest_pdpt)[0] = guest_pd | 7;
+    // The guest runs at low linear addresses; its PML4 maps them to the
+    // physical code and stack pages.
+    map_4k(guest_pml4, 0x1000, code_page, 3);
+    map_4k(guest_pml4, 0x2000, stack_page, 3);
+    memcpy(reinterpret_cast<void*>(code_page), guest_code, sizeof(guest_code));
+
+    if (!setup_vmcs(guest_pml4, 0x1000, 0x2000)) {
+        shutdown();
+        return false;
+    }
+
+    u64 rax = 0;
+    u64 flags = 0;
+    launch(GUEST_MAGIC, &rax, &flags);
+    const u64 reason = vmread(F_VM_EXIT_REASON);
+    const bool failed_launch = (flags & 1) != 0;
+    if (failed_launch) {
+        log::printf("[vmx] VMLAUNCH error %llu\n",
+                    static_cast<unsigned long long>(
+                        vmread(F_VM_INSTRUCTION_ERROR)));
+    }
+    const bool ok = !failed_launch && (reason == EXIT_REASON_VMCALL) &&
+                    (rax == GUEST_MAGIC);
+    log::printf("[vmx] guest exit reason=%llu rax=%llx %s\n",
+                static_cast<unsigned long long>(reason),
+                static_cast<unsigned long long>(rax), ok ? "ok" : "failed");
+    shutdown();
+    return ok;
+}
+
+void shutdown() {
+    if (!g_state.current) return;
+    vmxoff();
+    write_cr4(read_cr4() & ~(1ull << 13));
+    g_state.current = false;
+    if (g_state.owned) {
+        phys::free_page(g_state.vmcs_page);
+        phys::free_page(g_state.vmxon_page);
+        g_state.owned = false;
+    }
+    log::printf("[vmx] VMXOFF\n");
+}
+
+} // namespace vmm

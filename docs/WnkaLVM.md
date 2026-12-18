@@ -99,27 +99,33 @@ make test-lvm     # загрузить тот же guest и проверить �
 В консоли guest после загрузки доступны `/dev/wnkalvm` и
 `/lvm/wnkalvm_guest_test`; выход из QEMU — `Ctrl+A`, затем `X`.
 
-Это **не VT-x-запуск внутри WKernelU4X**: сейчас проверяется guest-половина
+Это **не загрузка Linux внутри WKernelU4X**: сейчас проверяется guest-половина
 конвейера на настоящем Linux 6.18, чтобы не портить текущую систему.
+Параллельно добавлен VT-x-каркас самого WKernelU4X (см. ниже).
 
 ## Текущий этап
 
-Реализованы обе половины протокола без VT-x и реального вендорного драйвера:
+Реализованы обе половины протокола, начальный VT-x VMM и реальный вендорный
+драйвер пока не подключены:
 
 - `kernel/include/lvm/wnkalvm.h` — протокол;
 - `kernel/src/lvm/wnkalvm.cpp` — synthetic PCI-устройство и обработка сообщений;
 - `lvm info` / `lvm selftest` в WnShellUX;
 - `tools/test-wnkalvm.sh` — boot-тест хостового backend;
-- guest-модуль и тесты из раздела выше.
+- guest-модуль и тесты из раздела выше;
+- `kernel/src/vmm/vmx.cpp` — VMXON/VMCS, 64-битный guest, `VMCALL`-выход;
+- `vmm info` / `vmm selftest` и `make test-vmx` — регресс VT-x во вложенном KVM.
 
 Это позволяет проверять конвейер «MMIO → сообщение → Wnka device/driver»
-без реального железа и без IOMMU.
+без реального железа и без IOMMU, а также отдельно проверять, что WKernelU4X
+уже умеет входить в VMX non-root и возвращаться по `VMCALL`.
 
 ## Следующие шаги
 
-1. VT-x/EPT VMM в WKernelU4X и загрузка минимального Linux 6.x guest вместо
-   отдельного QEMU-теста.
-2. Guest-шлюз: виртуальный PCI-девайс, MMIO-trap и hypercall-канал.
+1. Обработка `CPUID`/`HLT` и переиспользуемый цикл vCPU вместо одного `VMLAUNCH`.
+2. Привязка VM-exit/MMIO-trap к `lvm::dispatch()` и замена loopback-устройства
+   guest на реальный hypercall/shared-memory канал. Затем загрузка Linux 6.x
+   внутри WKernelU4X.
 3. initramfs guest-а: ядро, встроенный `.ko`, прошивки, `/bin/sh` и `.sh`-инициализация.
 4. Первый простой реальный драйвер (не Intel HD Graphics).
 5. Только после этого — GPU backend и проброс кадра в X11/TinyWM.

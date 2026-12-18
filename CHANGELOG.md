@@ -52,6 +52,11 @@
   и регресс `tools/test-lvm-guest.sh`. Всё собирается как `x86-64-baseline`.
   В основной `Makefile` добавлены цели `lvm-guest`, `run-lvm` / `run-guest`
   (интерактивная консоль) и `test-lvm`.
+- Добавлен минимальный Intel VT-x VMM внутри WKernelU4X: VMXON/VMCS, 64-битный
+  guest с 4-уровневым paging и `VMCALL`, команды `vmm info` / `vmm selftest`,
+  регресс `tools/test-vmx.sh` и цель `make test-vmx`. Тест требует вложенного
+  VMX (`-enable-kvm -cpu host,+vmx`); обычные QEMU-флаги не изменены. Guest
+  Linux 6.x и hypercall/MMIO-канал через VM-exit — следующие этапы.
 
 ## 0.02.3v — стабилизация X11 и загрузки (предыдущий этап)
 

@@ -123,6 +123,7 @@ LVM_GUEST_ENV  := LVM_GUEST_WORK=$(LVM_GUEST_WORK) KERNEL_SRC=$(KERNEL_SRC)
 
 .PHONY: all kernel bootloader glibc-v1 user-programs linux-progs wblibc busybox as tcc \
         guest-bin kmods image run run-headless lvm-guest run-lvm run-guest test-lvm \
+        test-vmx \
         test-lssfwo test-linux-abi \
         test-install test-users test-usb test-ehci test-ehci-hid test-xhci test-xhci-fs test-smp test-highmem print-qemuflags clean
 
@@ -330,6 +331,11 @@ test-xhci:
 test-xhci-fs:
 	QEMU=$(QEMU) QEMUFLAGS='$(QEMUFLAGS)' OVMF_CODE=$(OVMF_CODE) OVMF_VARS=$(OVMF_VARS) \
 	    sh tools/test-xhci-fs.sh
+
+# VT-x: WKernel enables VMX and launches a minimal guest under nested QEMU.
+test-vmx:
+	QEMU=$(QEMU) QEMUFLAGS='$(QEMUFLAGS)' OVMF_CODE=$(OVMF_CODE) OVMF_VARS=$(OVMF_VARS) \
+	    sh tools/test-vmx.sh
 
 # LSSFWO = Linux Sub-System For WnkaOS.
 test-lssfwo:
