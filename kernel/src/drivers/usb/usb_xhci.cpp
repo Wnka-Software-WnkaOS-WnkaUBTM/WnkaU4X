@@ -129,9 +129,13 @@ constexpr usize COMMAND_RING_TRBS = 64;
 constexpr usize EVENT_RING_TRBS = 256;
 constexpr usize EP_RING_TRBS = 64;
 
-constexpr u32 COMMAND_TIMEOUT_MS = 1000;
-constexpr u32 CONTROL_TIMEOUT_MS = 1000;
-constexpr u32 RESET_TIMEOUT_MS = 500;
+// Real controllers (notably Intel Bay Trail) can take considerably longer
+// than QEMU's xHCI to complete a command or a control transfer.  Keep the
+// polling windows generous so a slow but healthy device is not declared dead.
+constexpr u32 COMMAND_TIMEOUT_MS = 5000;
+constexpr u32 CONTROL_TIMEOUT_MS = 5000;
+constexpr u32 RESET_TIMEOUT_MS = 1500;
+constexpr u32 PORT_RECOVERY_MS = 50;
 
 struct Trb {
     u32 dw0 = 0;
@@ -647,6 +651,18 @@ void fill_endpoint_context(dma::Buffer* input, u8 dci, u32 type,
 // ---------------------------------------------------------------------------
 // Slots
 // ---------------------------------------------------------------------------
+
+// Clearing the DCBAA entry is part of releasing a slot: leaving a pointer to a
+// freed device context lets the controller read stale DMA on a late event or
+// after a failed Address Device.  Do this before freeing the context.
+void clear_dcbaa(u8 slot_id) {
+    if (g_controller.dma.dcbaa == nullptr || slot_id == 0 || slot_id > MAX_SLOTS) {
+        return;
+    }
+    auto* dcbaa = static_cast<volatile u64*>(g_controller.dma.dcbaa->virt);
+    dcbaa[slot_id] = 0;
+    asm volatile("mfence" ::: "memory");
+}
 
 void release_slot(SlotState& slot) {
     if (slot.input_context != nullptr) dma::free(slot.input_context);
@@ -1786,6 +1802,7 @@ void release_devices() {
     for (u8 i = 0; i < MAX_SLOTS; ++i) {
         if (!g_slots[i].used) continue;
         disable_slot(g_slots[i].slot);
+        clear_dcbaa(g_slots[i].slot);
         release_slot(g_slots[i]);
     }
     g_controller.slots_enabled = 0;
@@ -1866,9 +1883,9 @@ bool reset_port(u8 port) {
         return false;
     }
 
-    // USB 2.0 TRSTRCY: allow the port to finish recovery before Address
-    // Device. If the device disconnected during reset, bail out early.
-    const u64 recovery_deadline = deadline_after_ms(20);
+    // TRSTRCY: allow the port to finish recovery before Address Device.
+    // Bay Trail and some hub chains need longer than the USB 2.0 minimum.
+    const u64 recovery_deadline = deadline_after_ms(PORT_RECOVERY_MS);
     while (timer::ticks() < recovery_deadline) asm volatile("pause");
     status = portsc_read(port);
     if ((status & PORT_CCS) == 0 || (status & PORT_PED) == 0) {
@@ -1913,6 +1930,7 @@ bool begin_device(u8 port, usb::Device& device) {
 
     SlotState& slot = g_slots[slot_id - 1];
     release_slot(slot);
+    clear_dcbaa(slot_id);
     slot.input_context = runtime_alloc(
         static_cast<usize>(context_bytes()) * 33u);
     slot.device_context = runtime_alloc(
@@ -1920,6 +1938,7 @@ bool begin_device(u8 port, usb::Device& device) {
     slot.ep0_ring = runtime_alloc(EP_RING_TRBS * sizeof(Trb));
     if (slot.input_context == nullptr || slot.device_context == nullptr ||
         slot.ep0_ring == nullptr) {
+        clear_dcbaa(slot_id);
         release_slot(slot);
         disable_slot(slot_id);
         log::printf("[xhci] slot %u allocation failed\n", slot_id);
@@ -1950,6 +1969,7 @@ bool begin_device(u8 port, usb::Device& device) {
     if (!bsr_result.ok) {
         log::printf("[xhci] address device (BSR) failed code=%u (slot %u)\n",
                     bsr_result.code, slot_id);
+        clear_dcbaa(slot_id);
         release_slot(slot);
         disable_slot(slot_id);
         return false;
@@ -1957,7 +1977,7 @@ bool begin_device(u8 port, usb::Device& device) {
 
     // Give the controller a moment to settle the Default-state context before
     // the bus-visible Address Device step (helps on low-speed/Bay Trail ports).
-    const u64 bsr_settle = deadline_after_ms(2);
+    const u64 bsr_settle = deadline_after_ms(PORT_RECOVERY_MS);
     while (timer::ticks() < bsr_settle) asm volatile("pause");
 
     Trb address;
@@ -1969,6 +1989,7 @@ bool begin_device(u8 port, usb::Device& device) {
     if (!address_result.ok) {
         log::printf("[xhci] address device failed code=%u (slot %u)\n",
                     address_result.code, slot_id);
+        clear_dcbaa(slot_id);
         release_slot(slot);
         disable_slot(slot_id);
         return false;
@@ -2071,6 +2092,15 @@ bool xhci_control_op(usb::Controller&, usb::Device& device, u8 request_type,
     ControlResult result =
         control_transfer(*slot, request_type, request, value, index, data,
                          length);
+    if (!result.ok && result.code == 0) {
+        // A timed-out control transfer already triggered reset_ep0() and a
+        // fresh dequeue pointer.  One retry recovers slow real devices and
+        // late event-ring completions without looping forever on a stall.
+        log::printf("[xhci] control %02x/%02x retrying on slot %u\n",
+                    request_type, request, slot->slot);
+        result = control_transfer(*slot, request_type, request, value, index,
+                                  data, length);
+    }
     return result.ok;
 }
 

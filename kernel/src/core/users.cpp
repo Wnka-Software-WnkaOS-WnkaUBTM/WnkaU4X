@@ -893,23 +893,22 @@ static bool oobe_try_installed_store(bool live_media) {
 
 static bool oobe_first_boot_setup() {
     // First boot / no accounts: run minimal OOBE so user can create an account.
-    // On live install media this is optional (installer can still be used).
+    // Live install media is a self-contained root session: never block the
+    // first console command with an OOBE question there.  The installer (or
+    // `install -exp-tuy`) creates accounts on the target disk instead.
     const bool live_media = vfs::resolve("/install_files/payload") != nullptr ||
                             vfs::resolve("/install_files") != nullptr;
+    if (live_media) {
+        log::printf("\n[users] live media: skipping OOBE, starting live session.\n");
+        return true;
+    }
     log::printf("\n=== WnkaOS OOBE (first setup) ===\n");
     if (oobe_try_installed_store(live_media)) return true;
-    if (live_media) {
-        log::printf("Live media detected. No user accounts found.\n");
-        log::printf("You can create a temporary account or skip and run installer.\n");
-    } else {
-        log::printf("No user accounts found. Create the first account.\n");
-    }
+    log::printf("No user accounts found. Create the first account.\n");
     log::printf("Create account now? (y/n): ");
     char yn[16]; read_line(yn, sizeof(yn), false);
     if (!(yn[0]=='y' || yn[0]=='Y')) {
-        if (!live_media) {
-            log::printf("OOBE skipped. Continuing without login (not recommended).\n");
-        }
+        log::printf("OOBE skipped. Continuing without login (not recommended).\n");
         return true;
     }
 

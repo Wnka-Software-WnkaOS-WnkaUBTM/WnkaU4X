@@ -14,12 +14,28 @@
  * forks /wnka-term, so `run /tinywm` opens a real terminal window. */
 #include <X11/Xlib.h>
 
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 #define MAX(a, b) ((a) > (b) ? (a) : (b))
+
+/* Only terminals are our children to reap.  libx11 also forks the X server
+ * from XOpenDisplay(); a blanket waitpid(-1, ...) would reap that server and
+ * leave XNextEvent() spinning on a dead connection after Ctrl+C in a PTY. */
+#define MAX_TERMINALS 16
+static pid_t g_terminals[MAX_TERMINALS];
+
+static void remember_terminal(pid_t pid) {
+    for (int i = 0; i < MAX_TERMINALS; ++i) {
+        if (g_terminals[i] <= 0) {
+            g_terminals[i] = pid;
+            return;
+        }
+    }
+}
 
 /* Spawn another terminal.  Each one is offset from the previous so windows
  * cascade instead of covering each other completely. */
@@ -44,6 +60,7 @@ static pid_t spawn_terminal(void) {
         fflush(stdout);
         _exit(127);
     }
+    if (child > 0) remember_terminal(child);
     return child;
 }
 
@@ -92,16 +109,30 @@ int main(void) {
     XEvent ev;
     start.subwindow = None;
     for (;;) {
-        /* Terminals are forked children of the WM.  Reap finished ones so a
-         * closed window does not leave a zombie and its address space behind. */
-        int child_status = 0;
-        pid_t reaped;
-        while ((reaped = waitpid(-1, &child_status, WNOHANG)) > 0) {
-            printf("TINYWM-CHILD-EXIT pid=%d status=%d\n", (int)reaped,
-                   child_status);
-            fflush(stdout);
+        /* Reap only the terminals we spawned.  waitpid(-1, ...) also matches
+         * the X server forked by libx11; losing that child made the event loop
+         * spin forever on a dead display after a terminal closed. */
+        for (int i = 0; i < MAX_TERMINALS; ++i) {
+            pid_t pid = g_terminals[i];
+            if (pid <= 0) continue;
+            int child_status = 0;
+            pid_t reaped = waitpid(pid, &child_status, WNOHANG);
+            if (reaped == pid) {
+                printf("TINYWM-CHILD-EXIT pid=%d status=%d\n", (int)reaped,
+                       child_status);
+                fflush(stdout);
+                g_terminals[i] = 0;
+            } else if (reaped < 0 && errno == ECHILD) {
+                g_terminals[i] = 0;
+            }
         }
-        XNextEvent(dpy, &ev);
+        /* XNextEvent returns non-zero when the server closed the connection.
+         * Retrying it in a tight loop was an unkillable TinyWM "hang". */
+        if (XNextEvent(dpy, &ev) != 0) {
+            printf("TINYWM-SERVER-GONE\n");
+            fflush(stdout);
+            break;
+        }
         if (ev.type == KeyPress) {
             if (ev.xkey.keycode == f12) {
                 printf("TINYWM-QUIT\n");
@@ -148,4 +179,6 @@ int main(void) {
             start.subwindow = None;
         }
     }
+    XCloseDisplay(dpy);
+    return 0;
 }

@@ -86,8 +86,25 @@ bool enumerate_port(Controller& hc, u8 port, u8& next_address) {
     dev.port = port;
     if (hc.type == Controller::Type::XHCI) {
         // xHCI addresses the device through Address Device before any
-        // descriptor transfer; the slot ID becomes the USB address.
-        if (!xhci::begin_device(port, dev)) {
+        // descriptor transfer; the slot ID becomes the USB address.  Real
+        // controllers occasionally reject or time out the first SET_ADDRESS
+        // after a reset (link training / slow device).  Retry from a clean
+        // port state instead of losing the device for the whole session.
+        bool addressed = false;
+        for (u8 attempt = 0; attempt < 3 && !addressed; ++attempt) {
+            if (attempt != 0) {
+                delay_ms(50);
+                if (!port_reset(hc, port)) continue;
+                delay_ms(20);
+            }
+            addressed = xhci::begin_device(port, dev);
+            if (!addressed) {
+                log::printf("[usb] port %u: xHCI address attempt %u failed\n",
+                            static_cast<unsigned>(port),
+                            static_cast<unsigned>(attempt + 1));
+            }
+        }
+        if (!addressed) {
             log::printf("[usb] port %u: xHCI address device failed\n",
                         static_cast<unsigned>(port));
             return false;
