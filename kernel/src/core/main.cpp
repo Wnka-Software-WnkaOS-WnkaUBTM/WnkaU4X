@@ -3,6 +3,7 @@
 #include "arch/sse.h"
 #include "acpi/acpi.h"
 #include "drivers/smbios.h"
+#include "lvm/wnkalvm.h"
 #include "drivers/apic.h"
 #include "drivers/ioapic.h"
 #include "drivers/thermal.h"
@@ -304,6 +305,7 @@ extern "C" WNK_NORETURN void _kernel_entry(wnk::BootInfo* raw) {
     // Device subsystem: registry, PCI enumeration, driver probing. Runs
     // after the heap/phys init so later drivers can allocate memory.
     device::init();
+    lvm::init();
     drivers::init();
     block::init();
     usb::transfers_init();

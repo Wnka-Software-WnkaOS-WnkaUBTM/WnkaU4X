@@ -1,5 +1,6 @@
 /* Wnka-Software | MIT License | Copyright (c) 2026 Wnka-Software */
 #include "shell/shell.h"
+#include "lvm/wnkalvm.h"
 #include "user/syscall.h"
 #include "arch/arch.h"
 #include "console/console.h"
@@ -1268,6 +1269,28 @@ struct Command {
     const char* name;
     void (*func)(char* args);
 };
+
+void command_lvm(char* args) {
+    char* sub = skip_spaces(args);
+    if (strcmp(sub, "selftest") == 0) {
+        if (lvm::selftest()) {
+            log::printf("WNKA-LVM SELFTEST PASS\n");
+        } else {
+            log::printf("WNKA-LVM SELFTEST FAIL\n");
+            set_status(1);
+        }
+        return;
+    }
+    if (strcmp(sub, "info") == 0 || *sub == '\0') {
+        log::printf("WnkaLVM %u: vendor=%04x device=%04x backend=%s\n",
+                    lvm::VERSION, (unsigned)lvm::VENDOR_ID,
+                    (unsigned)lvm::DEVICE_ID,
+                    lvm::available() ? "ready" : "stopped");
+        return;
+    }
+    log::printf("usage: lvm info|selftest\n");
+    set_status(1);
+}
 
 void command_echo(char* args) {
     log::printf("%s\n", args);
@@ -3569,6 +3592,7 @@ const Command g_commands[] = {
     {"config", command_config},
     {"pci", command_pci},
     {"devices", command_devices},
+    {"lvm", command_lvm},
     {"disk", command_disk},
     {"root", command_root},
     {"mkfs", command_mkfs},
