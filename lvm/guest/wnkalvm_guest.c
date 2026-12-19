@@ -23,12 +23,16 @@ MODULE_LICENSE("MIT");
 MODULE_AUTHOR("Wnka-Software");
 MODULE_DESCRIPTION("WnkaLVM guest protocol endpoint");
 
+#define WNKALVM_HYPERCALL_MAGIC 0x574e4b41ull
+#define WNKALVM_HYPERCALL_DISPATCH 1ull
+
 struct wnkalvm_guest_state {
     struct mutex lock;
     uint32_t reg[4];
     bool irq_enabled;
     uint64_t next_handle;
     bool ready;
+    bool hypercall;
     uint8_t reply[WNKALVM_MAX_MESSAGE];
     size_t reply_len;
 };
@@ -164,6 +168,34 @@ static int dispatch_request(struct wnkalvm_guest_state* state,
     }
 }
 
+static bool wnkalvm_detect_hypercall(void) {
+    uint32_t eax, ebx, ecx, edx;
+    eax = 0x40000000u;
+    ecx = 0;
+    asm volatile("cpuid"
+                 : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx)
+                 : "a"(eax), "c"(ecx));
+    return eax >= 0x40000001u && ebx == 0x616b6e57u && ecx == 0x004d564cu;
+}
+
+static int wnkalvm_hypercall(const uint8_t* request, size_t request_len,
+                             uint8_t* reply, size_t reply_cap,
+                             size_t* reply_len) {
+    register unsigned long rax asm("rax") = WNKALVM_HYPERCALL_MAGIC;
+    register unsigned long rbx asm("rbx") = WNKALVM_HYPERCALL_DISPATCH;
+    register unsigned long rcx asm("rcx") = (unsigned long)request;
+    register unsigned long rdx asm("rdx") = request_len;
+    register unsigned long rsi asm("rsi") = (unsigned long)reply;
+    register unsigned long rdi asm("rdi") = reply_cap;
+    asm volatile("vmcall"
+                 : "+a"(rax), "+b"(rbx)
+                 : "c"(rcx), "d"(rdx), "S"(rsi), "D"(rdi)
+                 : "memory");
+    if ((long)rax < 0) return -EIO;
+    *reply_len = (size_t)rbx;
+    return 0;
+}
+
 static ssize_t wnkalvm_read(struct file* file, char __user* buffer,
                             size_t count, loff_t* pos) {
     struct wnkalvm_guest_state* state = &guest_state;
@@ -196,7 +228,12 @@ static ssize_t wnkalvm_write(struct file* file, const char __user* buffer,
     if (copy_from_user(request, buffer, count) != 0) return -EFAULT;
     mutex_lock(&state->lock);
     state->reply_len = 0;
-    result = dispatch_request(state, request, count);
+    if (state->hypercall) {
+        result = wnkalvm_hypercall(request, count, state->reply,
+                                   sizeof(state->reply), &state->reply_len);
+    } else {
+        result = dispatch_request(state, request, count);
+    }
     mutex_unlock(&state->lock);
     *pos = 0;
     return result == 0 ? (ssize_t)count : result;
@@ -252,6 +289,11 @@ static int __init wnkalvm_guest_init(void) {
     mutex_init(&guest_state.lock);
     guest_state.next_handle = 1;
     guest_state.ready = true;
+    guest_state.hypercall = wnkalvm_detect_hypercall();
+    if (guest_state.hypercall)
+        pr_info("[wnkalvm] hypercall transport detected\n");
+    else
+        pr_info("[wnkalvm] local loopback transport\n");
 
     result = misc_register(&wnkalvm_device);
     if (result != 0) return result;

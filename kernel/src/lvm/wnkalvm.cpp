@@ -57,7 +57,7 @@ bool write_reply(void* out, usize capacity, usize* out_len, u32 type,
     return true;
 }
 
-bool dispatch(const void* buffer, usize length, void* out, usize capacity,
+bool dispatch_impl(const void* buffer, usize length, void* out, usize capacity,
               usize* out_len) {
     if (!g_ready || buffer == nullptr || out == nullptr || out_len == nullptr) {
         return false;
@@ -221,6 +221,11 @@ void init() { reset_device(); }
 
 bool available() { return g_ready; }
 
+bool dispatch(const void* request, usize request_len, void* reply,
+              usize reply_capacity, usize* reply_len) {
+    return dispatch_impl(request, request_len, reply, reply_capacity, reply_len);
+}
+
 bool selftest() {
     reset_device();
 
@@ -231,7 +236,7 @@ bool selftest() {
 
     if (!make_request(Message::Hello, 1, static_cast<const Empty*>(nullptr), request,
                       &request_len) ||
-        !dispatch(request, request_len, reply, sizeof(reply), &reply_len) ||
+        !dispatch_impl(request, request_len, reply, sizeof(reply), &reply_len) ||
         !reply_ok(reply, reply_len, Message::Hello, 1)) {
         return false;
     }
@@ -243,7 +248,7 @@ bool selftest() {
 
     if (!make_request(Message::DeviceProbe, 2, static_cast<const Empty*>(nullptr),
                       request, &request_len) ||
-        !dispatch(request, request_len, reply, sizeof(reply), &reply_len) ||
+        !dispatch_impl(request, request_len, reply, sizeof(reply), &reply_len) ||
         !reply_ok(reply, reply_len, Message::DeviceProbe, 2)) {
         return false;
     }
@@ -259,7 +264,7 @@ bool selftest() {
     start.size = 4;
     start.value = CTRL_START;
     if (!make_request(Message::MmioWrite, 3, &start, request, &request_len) ||
-        !dispatch(request, request_len, reply, sizeof(reply), &reply_len) ||
+        !dispatch_impl(request, request_len, reply, sizeof(reply), &reply_len) ||
         !reply_ok(reply, reply_len, Message::MmioWrite, 3)) {
         return false;
     }
@@ -273,7 +278,7 @@ bool selftest() {
     memset(&dma, 0, sizeof(dma));
     dma.pages = 1;
     if (!make_request(Message::DmaAlloc, 4, &dma, request, &request_len) ||
-        !dispatch(request, request_len, reply, sizeof(reply), &reply_len) ||
+        !dispatch_impl(request, request_len, reply, sizeof(reply), &reply_len) ||
         !reply_ok(reply, reply_len, Message::DmaAlloc, 4)) {
         return false;
     }
@@ -287,14 +292,14 @@ bool selftest() {
     memset(&irq, 0, sizeof(irq));
     irq.vector = 32;
     if (!make_request(Message::IrqEnable, 5, &irq, request, &request_len) ||
-        !dispatch(request, request_len, reply, sizeof(reply), &reply_len) ||
+        !dispatch_impl(request, request_len, reply, sizeof(reply), &reply_len) ||
         !reply_ok(reply, reply_len, Message::IrqEnable, 5)) {
         return false;
     }
 
     if (!make_request(Message::FrameReady, 6, static_cast<const Empty*>(nullptr),
                       request, &request_len) ||
-        !dispatch(request, request_len, reply, sizeof(reply), &reply_len) ||
+        !dispatch_impl(request, request_len, reply, sizeof(reply), &reply_len) ||
         !reply_ok(reply, reply_len, Message::FrameReady, 6)) {
         return false;
     }
@@ -304,7 +309,7 @@ bool selftest() {
     status.offset = REG_STATUS;
     status.size = 4;
     if (!make_request(Message::MmioRead, 7, &status, request, &request_len) ||
-        !dispatch(request, request_len, reply, sizeof(reply), &reply_len) ||
+        !dispatch_impl(request, request_len, reply, sizeof(reply), &reply_len) ||
         !reply_ok(reply, reply_len, Message::MmioRead, 7)) {
         return false;
     }
@@ -317,7 +322,7 @@ bool selftest() {
 
     if (!make_request(Message::Shutdown, 8, static_cast<const Empty*>(nullptr),
                       request, &request_len) ||
-        !dispatch(request, request_len, reply, sizeof(reply), &reply_len) ||
+        !dispatch_impl(request, request_len, reply, sizeof(reply), &reply_len) ||
         !reply_ok(reply, reply_len, Message::Shutdown, 8) || available()) {
         return false;
     }

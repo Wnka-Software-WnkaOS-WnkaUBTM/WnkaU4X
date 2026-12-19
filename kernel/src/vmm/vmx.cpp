@@ -11,6 +11,7 @@
 #include "core/log.h"
 #include "core/string.h"
 #include "core/types.h"
+#include "lvm/wnkalvm.h"
 #include "mm/mm.h"
 
 namespace vmm {
@@ -454,21 +455,42 @@ bool init() {
 bool selftest() {
     if (!init()) return false;
 
-    static const u8 guest_code[] = {
-        0xb8, 0x01, 0x00, 0x00, 0x00, // mov eax, 1 (CPUID leaf)
-        0x0f, 0xa2,                   // cpuid
-        0xb8, 0x41, 0x4b, 0x4e, 0x57, // mov eax, 0x574e4b41
-        0x0f, 0x01, 0xc1,             // vmcall
-        0xf4,                         // hlt
+    // Guest: CPUID (tests VMRESUME path), then WnkaLVM Hello hypercall via
+    // VMCALL (RAX=magic, RBX=dispatch, RCX=req, RDX=req_len, RSI=rep,
+    // RDI=rep_cap).  On success RAX==0 and RBX==reply length; report pass/fail
+    // with a final magic VMCALL.  RCX/RSI are patched with physical addresses.
+    u8 guest_code[] = {
+        0xb8, 0x01, 0x00, 0x00, 0x00,       // 0:  mov eax, 1 (CPUID leaf)
+        0x0f, 0xa2,                         // 5:  cpuid
+        0x48, 0xb8,                         // 7:  movabs rax, HYPERCALL_MAGIC
+        0x41, 0x4b, 0x4e, 0x57, 0x00, 0x00, 0x00, 0x00,
+        0x48, 0xc7, 0xc3, 0x01, 0x00, 0x00, 0x00, // 17: mov rbx, 1 (DISPATCH)
+        0x48, 0xb9, 0,0,0,0,0,0,0,0,        // 24: movabs rcx, req_page (patched)
+        0x48, 0xc7, 0xc2, 0x10, 0x00, 0x00, 0x00, // 34: mov rdx, 16
+        0x48, 0xbe, 0,0,0,0,0,0,0,0,        // 41: movabs rsi, rep_page (patched)
+        0x48, 0xc7, 0xc7, 0x00, 0x01, 0x00, 0x00, // 51: mov rdi, 256
+        0x0f, 0x01, 0xc1,                   // 58: vmcall (hypercall)
+        0x48, 0x85, 0xc0,                   // 61: test rax, rax
+        0x75, 0x12,                         // 64: jne fail
+        0x48, 0x83, 0xfb, 0x24,             // 66: cmp rbx, 36 (ReplyHeader+HelloReply)
+        0x75, 0x0c,                         // 70: jne fail
+        0xb8, 0x41, 0x4b, 0x4e, 0x57,       // 72: mov eax, GUEST_MAGIC (pass)
+        0x0f, 0x01, 0xc1,                   // 77: vmcall
+        0xf4,                               // 80: hlt
+        0x48, 0x31, 0xc0,                   // 81: fail: xor rax, rax
+        0x0f, 0x01, 0xc1,                   // 84: vmcall
+        0xf4,                               // 87: hlt
     };
 
     const u64 code_page = phys::alloc_page();
     const u64 stack_page = phys::alloc_page();
+    const u64 req_page = phys::alloc_page();
+    const u64 rep_page = phys::alloc_page();
     const u64 guest_pml4 = phys::alloc_page();
     const u64 guest_pdpt = phys::alloc_page();
     const u64 guest_pd = phys::alloc_page();
-    if (code_page == 0 || stack_page == 0 || guest_pml4 == 0 ||
-        guest_pdpt == 0 || guest_pd == 0) {
+    if (code_page == 0 || stack_page == 0 || req_page == 0 || rep_page == 0 ||
+        guest_pml4 == 0 || guest_pdpt == 0 || guest_pd == 0) {
         log::printf("[vmx] cannot allocate guest pages\n");
         shutdown();
         return false;
@@ -476,13 +498,27 @@ bool selftest() {
     memset(reinterpret_cast<void*>(guest_pml4), 0, PAGE_SIZE);
     memset(reinterpret_cast<void*>(guest_pdpt), 0, PAGE_SIZE);
     memset(reinterpret_cast<void*>(guest_pd), 0, PAGE_SIZE);
+    memset(reinterpret_cast<void*>(req_page), 0, PAGE_SIZE);
+    memset(reinterpret_cast<void*>(rep_page), 0, PAGE_SIZE);
     reinterpret_cast<u64*>(guest_pml4)[0] = guest_pdpt | 7;
     reinterpret_cast<u64*>(guest_pdpt)[0] = guest_pd | 7;
     // The guest runs at low linear addresses; its PML4 maps them to the
-    // physical code and stack pages.
+    // physical code/stack and shared request/reply pages.
     map_4k(guest_pml4, 0x1000, code_page, 3);
     map_4k(guest_pml4, 0x2000, stack_page, 3);
+    map_4k(guest_pml4, 0x3000, req_page, 3);
+    map_4k(guest_pml4, 0x4000, rep_page, 3);
+    // Patch physical request/reply addresses into the guest image.
+    memcpy(guest_code + 26, &req_page, sizeof(req_page));
+    memcpy(guest_code + 43, &rep_page, sizeof(rep_page));
     memcpy(reinterpret_cast<void*>(code_page), guest_code, sizeof(guest_code));
+
+    // Build a Hello request in the shared page for the guest hypercall.
+    lvm::Header hello{};
+    hello.type = static_cast<u32>(lvm::Message::Hello);
+    hello.length = static_cast<u32>(sizeof(lvm::Header));
+    hello.request_id = 1;
+    memcpy(reinterpret_cast<void*>(req_page), &hello, sizeof(hello));
 
     if (!setup_vmcs(guest_pml4, 0x1000, 0x2000)) {
         shutdown();
@@ -506,8 +542,23 @@ bool selftest() {
         reason = vmread(F_VM_EXIT_REASON);
         const u32 basic = static_cast<u32>(reason & 0xffffull);
         if (basic == EXIT_REASON_CPUID) {
-            const CpuidRegs result = cpuid(static_cast<u32>(regs.rax),
-                                           static_cast<u32>(regs.rcx));
+            const u32 leaf = static_cast<u32>(regs.rax);
+            const u32 subleaf = static_cast<u32>(regs.rcx);
+            CpuidRegs result{};
+            if (leaf == 0x40000000u) {
+                // Hypervisor signature: "WnkaLVM     "
+                result.eax = 0x40000001u;
+                result.ebx = 0x616b6e57u; // "Wnka"
+                result.ecx = 0x004d564cu; // "LVM "
+                result.edx = 0x00000000u;
+            } else if (leaf == 0x40000001u) {
+                result.eax = static_cast<u32>(lvm::VERSION);
+                result.ebx = static_cast<u32>(lvm::HYPERCALL_MAGIC & 0xffffffffu);
+                result.ecx = static_cast<u32>(lvm::HYPERCALL_MAGIC >> 32);
+                result.edx = 0;
+            } else {
+                result = cpuid(leaf, subleaf);
+            }
             regs.rax = result.eax;
             regs.rbx = result.ebx;
             regs.rcx = result.ecx;
@@ -524,6 +575,24 @@ bool selftest() {
             break;
         }
         if (basic == EXIT_REASON_VMCALL) {
+            // WnkaLVM hypercall: dispatch a serialized request/reply pair.
+            if (regs.rax == lvm::HYPERCALL_MAGIC &&
+                regs.rbx == lvm::HYPERCALL_DISPATCH) {
+                const void* req = reinterpret_cast<const void*>(
+                    static_cast<usize>(regs.rcx));
+                void* rep = reinterpret_cast<void*>(
+                    static_cast<usize>(regs.rsi));
+                usize reply_len = 0;
+                const bool dispatched = lvm::dispatch(
+                    req, static_cast<usize>(regs.rdx), rep,
+                    static_cast<usize>(regs.rdi), &reply_len);
+                regs.rax = dispatched ? 0 : static_cast<u64>(-1);
+                regs.rbx = static_cast<u64>(reply_len);
+                const u64 rip = vmread(F_GUEST_RIP);
+                const u64 len = vmread(F_VM_EXIT_INSTRUCTION_LEN);
+                vmwrite(F_GUEST_RIP, rip + len);
+                continue;
+            }
             ok = regs.rax == GUEST_MAGIC;
             break;
         }

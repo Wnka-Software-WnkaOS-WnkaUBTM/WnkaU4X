@@ -15,6 +15,19 @@ constexpr u16 DEVICE_ID = 0x4b41; // "KA"
 constexpr u32 VERSION = 1;
 constexpr u32 MAX_MESSAGE = 256;
 
+// VMCALL hypercall ABI (guest ring 0, VMX non-root -> WKernelU4X):
+//   RAX = HYPERCALL_MAGIC
+//   RBX = HYPERCALL_DISPATCH
+//   RCX = request guest physical address
+//   RDX = request length
+//   RSI = reply guest physical address
+//   RDI = reply capacity
+// Returns: RAX = 0 on success / negative on error, RBX = reply length.
+// This first ABI assumes guest physical addresses are directly accessible to
+// the host (identity-mapped, no EPT remapping) which matches the current vCPU.
+constexpr u64 HYPERCALL_MAGIC = 0x574e4b41ull; // "WNKA"
+constexpr u64 HYPERCALL_DISPATCH = 1;
+
 enum class Message : u32 {
     Hello = 1,
     DeviceProbe,
@@ -89,6 +102,11 @@ void init();
 
 // True while the backend accepts messages.
 bool available();
+
+// Route one serialized request to the synthetic backend.  This is the entry
+// point used by both the in-kernel selftest and the VT-x hypercall bridge.
+bool dispatch(const void* request, usize request_len, void* reply,
+              usize reply_capacity, usize* reply_len);
 
 // Exercise hello/probe/MMIO/DMA/IRQ/frame/shutdown against the synthetic
 // device.  Used by `lvm selftest` and tools/test-wnkalvm.sh.

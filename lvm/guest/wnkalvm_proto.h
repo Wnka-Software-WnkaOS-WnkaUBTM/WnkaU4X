@@ -17,6 +17,9 @@ typedef u64 uint64_t;
 #define WNKALVM_VERSION 1
 #define WNKALVM_MAX_MESSAGE 256
 
+#define WNKALVM_HYPERCALL_MAGIC 0x574e4b41ull
+#define WNKALVM_HYPERCALL_DISPATCH 1ull
+
 enum wnkalvm_message {
     WNKALVM_HELLO = 1,
     WNKALVM_DEVICE_PROBE,
