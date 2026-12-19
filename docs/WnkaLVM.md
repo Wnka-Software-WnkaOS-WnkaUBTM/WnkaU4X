@@ -113,7 +113,9 @@ make test-lvm     # загрузить тот же guest и проверить �
 - `lvm info` / `lvm selftest` в WnShellUX;
 - `tools/test-wnkalvm.sh` — boot-тест хостового backend;
 - guest-модуль и тесты из раздела выше;
-- `kernel/src/vmm/vmx.cpp` — VMXON/VMCS, 64-битный guest, `VMCALL`-выход;
+- `kernel/src/vmm/vmx.cpp` + `kernel/src/vmm/vmx_entry.S` — VMXON/VMCS,
+  64-битный guest, цикл vCPU (`VMLAUNCH`/`VMRESUME`), обработка `CPUID` и
+  `VMCALL`-выход;
 - `vmm info` / `vmm selftest` и `make test-vmx` — регресс VT-x во вложенном KVM.
 
 Это позволяет проверять конвейер «MMIO → сообщение → Wnka device/driver»

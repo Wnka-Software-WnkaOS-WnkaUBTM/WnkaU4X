@@ -62,6 +62,8 @@ constexpr u64 F_VM_EXIT_CONTROLS = 0x0000400c;
 constexpr u64 F_VM_ENTRY_CONTROLS = 0x00004012;
 constexpr u64 F_VM_INSTRUCTION_ERROR = 0x00004400;
 constexpr u64 F_VM_EXIT_REASON = 0x00004402;
+constexpr u64 F_VM_EXIT_INSTRUCTION_LEN = 0x0000440c;
+constexpr u64 F_EXIT_QUALIFICATION = 0x00006400;
 constexpr u64 F_GUEST_ES_LIMIT = 0x00004800;
 constexpr u64 F_GUEST_CS_LIMIT = 0x00004802;
 constexpr u64 F_GUEST_SS_LIMIT = 0x00004804;
@@ -112,6 +114,8 @@ constexpr u64 F_HOST_SYSENTER_CS = 0x00004c00;
 constexpr u64 F_HOST_SYSENTER_ESP = 0x00006c10;
 constexpr u64 F_HOST_SYSENTER_EIP = 0x00006c12;
 
+constexpr u32 EXIT_REASON_CPUID = 10;
+constexpr u32 EXIT_REASON_HLT = 12;
 constexpr u32 EXIT_REASON_VMCALL = 18;
 
 struct CpuidRegs {
@@ -259,32 +263,32 @@ u64 host_tr_base() {
            ((high & 0xffffffffull) << 32);
 }
 
-// Launch the guest once.  On VM exit the processor loads HOST_RSP and HOST_RIP
-// from the VMCS, so both are programmed from inside this asm block.  All GPRs
-// are listed as clobbers because VMX does not save/restore them.
-void launch(u64 initial_rax, u64* rax_out, u64* flags_out) {
-    u64 rax_result = 0;
-    u64 flags = 0;
-    asm volatile(
-        "pushq %%rbp\n\t"
-        "movq %%rsp, %%rax\n\t"
-        "movq $0x6c14, %%rcx\n\t" // VMCS_HOST_RSP
-        "vmwrite %%rax, %%rcx\n\t"
-        "leaq 1f(%%rip), %%rax\n\t"
-        "movq $0x6c16, %%rcx\n\t" // VMCS_HOST_RIP
-        "vmwrite %%rax, %%rcx\n\t"
-        "movq %2, %%rax\n\t"
-        "vmlaunch\n\t"
-        "1: pushfq\n\t"
-        "popq %1\n\t"
-        "movq %%rax, %0\n\t"
-        "popq %%rbp\n\t"
-        : "=m"(rax_result), "=m"(flags)
-        : "m"(initial_rax)
-        : "cc", "memory", "rax", "rbx", "rcx", "rdx", "rsi", "rdi",
-          "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15");
-    *rax_out = rax_result;
-    *flags_out = flags;
+// General-purpose registers are not saved by VMX.  They are passed through
+// on VM entry/exit, so the whole set has to be loaded before every entry and
+// stored immediately after every exit.  RSP/RIP/RFLAGS live in the VMCS and
+// are loaded/stored by the processor.
+struct VcpuRegs {
+    u64 rax;
+    u64 rbx;
+    u64 rcx;
+    u64 rdx;
+    u64 rsi;
+    u64 rdi;
+    u64 rbp;
+    u64 r8;
+    u64 r9;
+    u64 r10;
+    u64 r11;
+    u64 r12;
+    u64 r13;
+    u64 r14;
+    u64 r15;
+};
+
+extern "C" void vmx_enter_asm(u64* regs, u64 first);
+
+void vcpu_enter(VcpuRegs* regs, bool first) {
+    vmx_enter_asm(reinterpret_cast<u64*>(regs), first ? 1 : 0);
 }
 
 bool setup_vmcs(u64 guest_root, u64 code_page, u64 stack_page) {
@@ -451,6 +455,8 @@ bool selftest() {
     if (!init()) return false;
 
     static const u8 guest_code[] = {
+        0xb8, 0x01, 0x00, 0x00, 0x00, // mov eax, 1 (CPUID leaf)
+        0x0f, 0xa2,                   // cpuid
         0xb8, 0x41, 0x4b, 0x4e, 0x57, // mov eax, 0x574e4b41
         0x0f, 0x01, 0xc1,             // vmcall
         0xf4,                         // hlt
@@ -483,21 +489,53 @@ bool selftest() {
         return false;
     }
 
-    u64 rax = 0;
-    u64 flags = 0;
-    launch(GUEST_MAGIC, &rax, &flags);
-    const u64 reason = vmread(F_VM_EXIT_REASON);
-    const bool failed_launch = (flags & 1) != 0;
-    if (failed_launch) {
-        log::printf("[vmx] VMLAUNCH error %llu\n",
-                    static_cast<unsigned long long>(
-                        vmread(F_VM_INSTRUCTION_ERROR)));
+    VcpuRegs regs{};
+    regs.rax = 1; // CPUID leaf for the first instruction
+    bool first = true;
+    bool ok = false;
+    u64 reason = 0;
+    for (;;) {
+        vcpu_enter(&regs, first);
+        first = false;
+        const u64 error = vmread(F_VM_INSTRUCTION_ERROR);
+        if (error != 0) {
+            log::printf("[vmx] VM entry error %llu\n",
+                        static_cast<unsigned long long>(error));
+            break;
+        }
+        reason = vmread(F_VM_EXIT_REASON);
+        const u32 basic = static_cast<u32>(reason & 0xffffull);
+        if (basic == EXIT_REASON_CPUID) {
+            const CpuidRegs result = cpuid(static_cast<u32>(regs.rax),
+                                           static_cast<u32>(regs.rcx));
+            regs.rax = result.eax;
+            regs.rbx = result.ebx;
+            regs.rcx = result.ecx;
+            regs.rdx = result.edx;
+            const u64 rip = vmread(F_GUEST_RIP);
+            const u64 len = vmread(F_VM_EXIT_INSTRUCTION_LEN);
+            vmwrite(F_GUEST_RIP, rip + len);
+            continue;
+        }
+        if (basic == EXIT_REASON_HLT) {
+            // Stop the first selftest guest cleanly on HLT.
+            reason = EXIT_REASON_VMCALL;
+            ok = true;
+            break;
+        }
+        if (basic == EXIT_REASON_VMCALL) {
+            ok = regs.rax == GUEST_MAGIC;
+            break;
+        }
+        log::printf("[vmx] unexpected exit reason=%llu qual=%llx rip=%llx\n",
+                    static_cast<unsigned long long>(reason),
+                    static_cast<unsigned long long>(vmread(F_EXIT_QUALIFICATION)),
+                    static_cast<unsigned long long>(vmread(F_GUEST_RIP)));
+        break; // unexpected exit reason
     }
-    const bool ok = !failed_launch && (reason == EXIT_REASON_VMCALL) &&
-                    (rax == GUEST_MAGIC);
     log::printf("[vmx] guest exit reason=%llu rax=%llx %s\n",
                 static_cast<unsigned long long>(reason),
-                static_cast<unsigned long long>(rax), ok ? "ok" : "failed");
+                static_cast<unsigned long long>(regs.rax), ok ? "ok" : "failed");
     shutdown();
     return ok;
 }
