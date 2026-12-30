@@ -1086,6 +1086,14 @@ static void handle_change_window_attributes(Client *client,
                 Window *window = find_window(id);
                 if (window != NULL) window->event_mask = data;
             }
+        } else if ((1u << bit) == X11_CWOverrideRedirect) {
+            Window *window = find_window(id);
+            if (window != NULL && window->override_redirect != (data != 0)) {
+                mark_window_dirty(window);
+                window->override_redirect = data != 0;
+                mark_window_dirty(window);
+                mark_all_dirty();
+            }
         }
     }
 }
@@ -2012,6 +2020,18 @@ static void handle_mouse(void) {
                                g_mouse_x, g_mouse_y, g_mouse_x - origin_x,
                                g_mouse_y - origin_y,
                                button_state_mask(g_mouse_buttons), 0);
+        }
+        /* The WM selects PointerMotionMask on root to drive menu hover
+         * highlighting over override-redirect panel/menu windows. */
+        if (g_grab_client == NULL) {
+            Client *root = root_client();
+            if (root != NULL &&
+                (root->root_event_mask & X11_PointerMotionMask) != 0) {
+                send_pointer_event(root, X11_MotionNotify, WNK_X11_ROOT_ID,
+                                   child, g_mouse_x, g_mouse_y,
+                                   g_mouse_x, g_mouse_y,
+                                   button_state_mask(g_mouse_buttons), 0);
+            }
         }
     }
 

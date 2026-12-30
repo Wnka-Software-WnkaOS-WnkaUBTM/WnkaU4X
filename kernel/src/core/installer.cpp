@@ -151,6 +151,7 @@ bool ensure_programs(const char* data_mount) {
         "/mnt/data/bin/tcc",
         "/mnt/data/bin/as",
         "/mnt/data/bin/tinywm",
+        "/mnt/data/bin/wnka-panel",
     };
     (void)data_mount;
     for (const char* path : required) {

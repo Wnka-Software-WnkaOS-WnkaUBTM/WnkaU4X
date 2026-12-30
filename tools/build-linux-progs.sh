@@ -43,6 +43,9 @@ ar rcs "$x11_dir/build/libx11_wnka.a" "$x11_dir/build/libx11_wnka.o"
     -o "$root/initrd/programs/tinywm" \
     "$x11_dir/tinywm.c" "$x11_dir/build/libx11_wnka.a"
 "$cc" -static -O2 -Wall -Wextra -Werror -I"$x11_dir" \
+    -o "$root/initrd/programs/wnka-panel" \
+    "$x11_dir/wnka_panel.c" "$x11_dir/build/libx11_wnka.a"
+"$cc" -static -O2 -Wall -Wextra -Werror -I"$x11_dir" \
     -o "$root/initrd/programs/wm-test" \
     "$x11_dir/wm_test.c" "$x11_dir/build/libx11_wnka.a"
 "$cc" -static -O2 -Wall -Wextra -Werror -I"$x11_dir" \
@@ -75,6 +78,7 @@ file "$root/initrd/programs/linux-hello" \
      "$root/initrd/programs/x11-hello" \
      "$root/initrd/programs/xserver" \
      "$root/initrd/programs/tinywm" \
+     "$root/initrd/programs/wnka-panel" \
      "$root/initrd/programs/wm-test" \
      "$root/initrd/programs/wnka-term" \
      "$root/initrd/programs/ldssfwo-test" \

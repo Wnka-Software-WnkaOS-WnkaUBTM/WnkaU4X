@@ -312,6 +312,10 @@ int XWnkDrawText8(Display *display, Drawable drawable, GC gc,
                   int x, int y, const char *string, int length);
 int XConnectionNumber(Display *display);
 int XWnkSetWindowTitle(Display *display, Window window, const char *title);
+/* WnkaOS shim extension: mark a window override_redirect so the compositor
+ * draws it without a title bar/frame (used for panels, menus and dialogs). */
+int XWnkSetOverrideRedirect(Display *display, Window window,
+                            Bool override_redirect);
 
 int XMoveWindow(Display *display, Window window, int x, int y);
 int XMoveResizeWindow(Display *display, Window window, int x, int y,

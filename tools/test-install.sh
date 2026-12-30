@@ -208,10 +208,34 @@ boot_flags() {
         -device ide-hd,drive=t1
 }
 
+# Wait until the guest shell is ready.  An installed disk with no accounts
+# shows the first-boot OOBE question before the shell prompt; answer "n" so
+# it does not swallow the first test command.
+wait_shell() {
+    log=$1
+    i=0
+    while [ "$i" -lt 40 ]; do
+        i=$((i + 1))
+        sleep 1
+        if grep -a -q 'Create account now? (y/n):' "$log"; then
+            printf 'n\r'
+            break
+        fi
+        if grep -a -q 'wnka:/>' "$log"; then break; fi
+    done
+    i=0
+    while [ "$i" -lt 20 ]; do
+        i=$((i + 1))
+        sleep 1
+        if grep -a -q 'wnka:/>' "$log"; then break; fi
+    done
+    sleep 1
+}
+
 # First boot: the installed system auto-switches root to p2 (DATA).  Verify
 # the marker, programs copied by the installer, write a persistence file and
 # reboot.  -no-reboot turns `reboot` into a clean QEMU exit.
-( sleep 10
+( wait_shell "$boot1_log"
   printf 'cat /installed\r'
   sleep 2
   printf 'ls /bin\r'
@@ -235,11 +259,12 @@ check_file "$boot1_log" 'busybox' 'p2 contains /bin/busybox after install'
 check_file "$boot1_log" 'tcc' 'p2 contains /bin/tcc after install'
 check_file "$boot1_log" 'as' 'p2 contains /bin/as after install'
 check_file "$boot1_log" 'tinywm' 'p2 contains /bin/tinywm after install'
+check_file "$boot1_log" 'wnka-panel' 'p2 contains /bin/wnka-panel after install'
 check_file "$boot1_log" 'wnka-programs=1' 'programs marker present on p2'
 check_absent "$boot1_log" 'KERNEL PANIC' 'no kernel panic on first installed boot'
 
 # Second boot: the file written on p2 must still be there (no manual root switch).
-( sleep 10
+( wait_shell "$boot2_log"
   printf 'cat /persist.txt\r'
   sleep 2
   printf 'reboot\r'

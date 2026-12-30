@@ -914,6 +914,18 @@ int XConnectionNumber(Display *display) {
     return display != NULL && display->open ? display->fd : -1;
 }
 
+int XWnkSetOverrideRedirect(Display *display, Window window,
+                            Bool override_redirect) {
+    if (display == NULL || !display->open || window == None) return 0;
+    unsigned char *request = request_start(display, X11_ChangeWindowAttributes,
+                                           0, 16);
+    if (request == NULL) return 0;
+    wnk_put32(request + 4, window);
+    wnk_put32(request + 8, X11_CWOverrideRedirect);
+    wnk_put32(request + 12, override_redirect ? 1u : 0u);
+    return 1;
+}
+
 int XWnkSetWindowTitle(Display *display, Window window, const char *title) {
     if (display == NULL || !display->open || title == NULL) return 0;
     size_t length = strlen(title);
